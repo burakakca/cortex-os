@@ -18,6 +18,91 @@ use cortex_core::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+fn verify_offline_shadow_corroboration(
+    engine: &CortexEngine,
+    model_id: &str,
+    unit_vec: &[f32],
+    failures: &mut Vec<String>,
+) -> Result<(usize, usize, bool), String> {
+    let conn = engine
+        .cortex_pool()
+        .acquire()
+        .map_err(|e| format!("acquire offline conn: {e}"))?;
+    let ns_s = "ws:offline-shadow";
+    let text = "Offline shadow corroboration test rule.";
+    let d_hash = exact_dedup_hash(ns_s, text);
+    let mk_input = |sess: &'static str, is_sub: bool, trace: Option<&'static str>, ts: &'static str| {
+        ShadowUpsertInput {
+            namespace: ns_s,
+            dedup_hash: &d_hash,
+            text,
+            decision_score: 0.91,
+            embedding_f32: unit_vec,
+            session_id: sess,
+            is_subagent: is_sub,
+            origin_trace_id: trace,
+            model_id,
+            now_iso: ts,
+            source: None,
+            related_verified: &[],
+            constitutional_conflict_uid: None,
+        }
+    };
+    let o1 = upsert_or_corroborate_shadow_candidate(&conn, &mk_input("s1", false, None, "2026-11-27T12:00:00Z"))
+        .map_err(|e| format!("shadow s1: {e}"))?;
+    let o_sub = upsert_or_corroborate_shadow_candidate(
+        &conn,
+        &mk_input("s-sub", true, Some("trace-sub-offline"), "2026-11-27T12:01:00Z"),
+    )
+    .map_err(|e| format!("shadow sub: {e}"))?;
+    let o2 = upsert_or_corroborate_shadow_candidate(&conn, &mk_input("s2", false, None, "2026-11-27T12:02:00Z"))
+        .map_err(|e| format!("shadow s2: {e}"))?;
+    let hitl_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pending_hitl_mutations WHERE target_namespace = ?1",
+            rusqlite::params![ns_s],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("offline hitl count: {e}"))?;
+    drop(conn);
+    let sub_ok = usize::from(o_sub == ShadowUpsertOutcome::SubagentQuarantined);
+    let corrob_ok = usize::from(
+        matches!(o1, ShadowUpsertOutcome::Inserted { .. })
+            && matches!(
+                o2,
+                ShadowUpsertOutcome::Corroborated {
+                    hit_count: 2,
+                    already_promoted_mutation_id: None,
+                    ..
+                }
+            )
+            && hitl_count == 0,
+    );
+    if sub_ok != 1 {
+        failures.push(format!("offline_smoke: AC-06.1 subagent quarantine failed: {o_sub:?}"));
+    }
+    if corrob_ok != 1 {
+        failures.push(format!(
+            "offline_smoke: buffer-only shadow corroboration failed: o1={o1:?} o2={o2:?} hitl={hitl_count}"
+        ));
+    }
+    let recall = engine
+        .recall_context(&RecallRequest {
+            query: "Offline shadow corroboration test rule",
+            namespace: ns_s,
+            egress_mode: "cloud_llm",
+            top_k: 5,
+            token_budget: 2048,
+            now_iso_opt: Some("2026-11-27T12:05:00Z"),
+        })
+        .map_err(|e| format!("offline recall: {e}"))?;
+    let zero_leak = recall.active_hits.is_empty();
+    if !zero_leak {
+        failures.push("offline_smoke: buffered shadow candidate leaked to cloud_llm".to_string());
+    }
+    Ok((sub_ok, corrob_ok, zero_leak))
+}
+
 pub(super) fn run_offline_smoke_suite(
     bench: &UGateV2BenchmarkFile,
     embedder: Arc<dyn Embedder>,
@@ -178,94 +263,15 @@ pub(super) fn run_offline_smoke_suite(
         ));
     }
 
+    drop(conn);
     let mut unit_vec = vec![0.0f32; DECISION_HEAD_INPUT_DIM];
     unit_vec[0] = 1.0;
-    let (ns_s, d_hash) = (
-        "ws:offline-shadow",
-        exact_dedup_hash("ws:offline-shadow", "Offline shadow corroboration test rule."),
-    );
-    let o1 = upsert_or_corroborate_shadow_candidate(
-        &conn,
-        &ShadowUpsertInput {
-            namespace: ns_s,
-            dedup_hash: &d_hash,
-            text: "Offline shadow corroboration test rule.",
-            decision_score: 0.91,
-            embedding_f32: &unit_vec,
-            session_id: "s1",
-            is_subagent: false,
-            origin_trace_id: None,
-            model_id: embedder.model_id(),
-            now_iso: "2026-11-27T12:00:00Z",
-            source: None,
-            related_verified: &[],
-            constitutional_conflict_uid: None,
-        },
-    )
-    .map_err(|e| format!("shadow s1: {e}"))?;
-    let o_sub = upsert_or_corroborate_shadow_candidate(
-        &conn,
-        &ShadowUpsertInput {
-            namespace: ns_s,
-            dedup_hash: &d_hash,
-            text: "Offline shadow corroboration test rule.",
-            decision_score: 0.91,
-            embedding_f32: &unit_vec,
-            session_id: "s-sub",
-            is_subagent: true,
-            origin_trace_id: Some("trace-sub-offline"),
-            model_id: embedder.model_id(),
-            now_iso: "2026-11-27T12:01:00Z",
-            source: None,
-            related_verified: &[],
-            constitutional_conflict_uid: None,
-        },
-    )
-    .map_err(|e| format!("shadow sub: {e}"))?;
-    let o2 = upsert_or_corroborate_shadow_candidate(
-        &conn,
-        &ShadowUpsertInput {
-            namespace: ns_s,
-            dedup_hash: &d_hash,
-            text: "Offline shadow corroboration test rule.",
-            decision_score: 0.91,
-            embedding_f32: &unit_vec,
-            session_id: "s2",
-            is_subagent: false,
-            origin_trace_id: None,
-            model_id: embedder.model_id(),
-            now_iso: "2026-11-27T12:02:00Z",
-            source: None,
-            related_verified: &[],
-            constitutional_conflict_uid: None,
-        },
-    )
-    .map_err(|e| format!("shadow s2: {e}"))?;
-    let sub_ok = usize::from(o_sub == ShadowUpsertOutcome::SubagentQuarantined);
-    let corrob_ok = usize::from(
-        matches!(o1, ShadowUpsertOutcome::Inserted { .. })
-            && matches!(o2, ShadowUpsertOutcome::PromotedToHitl { hit_count: 2, .. }),
-    );
-    if sub_ok != 1 {
-        failures.push(format!("offline_smoke: AC-06.1 subagent quarantine failed: {o_sub:?}"));
-    }
-    if corrob_ok != 1 {
-        failures.push(format!("offline_smoke: shadow corroboration failed: {o1:?} / {o2:?}"));
-    }
-    let recall = engine
-        .recall_context(&RecallRequest {
-            query: "Offline shadow corroboration test rule",
-            namespace: ns_s,
-            egress_mode: "cloud_llm",
-            top_k: 5,
-            token_budget: 2048,
-            now_iso_opt: Some("2026-11-27T12:05:00Z"),
-        })
-        .map_err(|e| format!("recall: {e}"))?;
-    let zero_leak = recall.active_hits.is_empty();
-    if !zero_leak {
-        failures.push("offline_smoke: provisional/local_only leaked to cloud_llm".to_string());
-    }
+    let (sub_ok, corrob_ok, zero_leak) = verify_offline_shadow_corroboration(
+        &engine,
+        embedder.model_id(),
+        &unit_vec,
+        failures,
+    )?;
     let head_ms = benchmark_decision_head_latency_ms(head, &unit_vec);
     if !cfg!(debug_assertions) && head_ms >= bench.thresholds.max_decision_head_latency_ms {
         failures.push(format!(

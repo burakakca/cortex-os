@@ -77,29 +77,11 @@ struct CapRowMeta {
     decision_score: f64,
 }
 
-/// Enforce the per-session uncorroborated quota (`32`) and namespace row cap (`256`) using a
-/// single namespace scan and canonical UTC timestamp + normalized score ordering (immune to
-/// legacy `.nnnnnnnnnZ` / space-separated ASCII collation drift).
-///
-/// When `recycling_candidate_id` is `Some(id)`, that existing row will be overwritten in place
-/// (zero net increase against the 256-row namespace cap) while still enforcing the 32-row
-/// per-session uncorroborated quota for `session_id` (grouping all unverified sentinel rows
-/// together under the shared unverified quota).
-///
-/// Returns `Ok(true)` when room is available (evicting only after both caps validate: strictly
-/// weaker own rows at the 32-row per-session quota, and unprotected non-strictly-higher-ranked
-/// rows at the 256-row namespace cap), or `Ok(false)` when the insert must be skipped
-/// (`ShadowUpsertOutcome::SkippedCapFull`) with zero rows deleted.
-pub(super) fn enforce_namespace_row_cap(
+fn load_namespace_cap_rows(
     conn: &Connection,
     namespace: &str,
-    session_id: &str,
-    canon_now: &str,
-    decision_score: f64,
-    recycling_candidate_id: Option<&str>,
-) -> rusqlite::Result<bool> {
-    let new_score = normalize_score_for_cmp(decision_score);
-    let session_is_unverified = is_unverified_shadow_session_id(session_id);
+    protected_candidate_id: Option<&str>,
+) -> rusqlite::Result<Vec<CapRowMeta>> {
     let mut stmt = conn.prepare(
         "SELECT candidate_id, first_session_id, hit_count,
                 promoted_mutation_id, updated_at, decision_score
@@ -122,21 +104,25 @@ pub(super) fn enforce_namespace_row_cap(
 
     let mut rows: Vec<CapRowMeta> = Vec::with_capacity(raw_rows.len());
     for (candidate_id, first_session_id, hit_count, promoted_mid, updated_at, score) in raw_rows {
-        let eviction_tier = match promoted_mid.as_deref() {
-            Some(mid) => {
-                if is_shadow_promotion_live(conn, namespace, mid)? {
-                    EvictionTier::Protected
-                } else {
-                    EvictionTier::NonLivePromoted
+        let eviction_tier = if protected_candidate_id == Some(candidate_id.as_str()) {
+            EvictionTier::Protected
+        } else {
+            match promoted_mid.as_deref() {
+                Some(mid) => {
+                    if is_shadow_promotion_live(conn, namespace, mid)? {
+                        EvictionTier::Protected
+                    } else {
+                        EvictionTier::NonLivePromoted
+                    }
                 }
-            }
-            None => {
-                if !is_unverified_shadow_session_id(&first_session_id)
-                    && hit_count >= SHADOW_PROMOTE_HIT_THRESHOLD
-                {
-                    EvictionTier::Protected
-                } else {
-                    EvictionTier::Unpromoted
+                None => {
+                    if !is_unverified_shadow_session_id(&first_session_id)
+                        && hit_count >= SHADOW_PROMOTE_HIT_THRESHOLD
+                    {
+                        EvictionTier::Protected
+                    } else {
+                        EvictionTier::Unpromoted
+                    }
                 }
             }
         };
@@ -148,6 +134,36 @@ pub(super) fn enforce_namespace_row_cap(
             decision_score: normalize_score_for_cmp(score),
         });
     }
+    Ok(rows)
+}
+
+/// Enforce the per-session uncorroborated quota (`32`) and namespace row cap (`256`) using a
+/// single namespace scan and canonical UTC timestamp + normalized score ordering (immune to
+/// legacy `.nnnnnnnnnZ` / space-separated ASCII collation drift).
+///
+/// When `recycling_candidate_id` is `Some(id)`, that existing row will be overwritten in place
+/// (zero net increase against the 256-row namespace cap) while still enforcing the 32-row
+/// per-session uncorroborated quota for `session_id` (grouping all unverified sentinel rows
+/// together under the shared unverified quota). When `protected_candidate_id` is `Some(id)`,
+/// that matched candidate is transiently classified as `EvictionTier::Protected` so inserting a
+/// corroborating variant sibling never self-evicts its primary row.
+///
+/// Returns `Ok(true)` when room is available (evicting only after both caps validate: strictly
+/// weaker own rows at the 32-row per-session quota, and unprotected non-strictly-higher-ranked
+/// rows at the 256-row namespace cap), or `Ok(false)` when the insert must be skipped
+/// (`ShadowUpsertOutcome::SkippedCapFull`) with zero rows deleted.
+pub(super) fn enforce_namespace_row_cap(
+    conn: &Connection,
+    namespace: &str,
+    session_id: &str,
+    canon_now: &str,
+    decision_score: f64,
+    recycling_candidate_id: Option<&str>,
+    protected_candidate_id: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let new_score = normalize_score_for_cmp(decision_score);
+    let session_is_unverified = is_unverified_shadow_session_id(session_id);
+    let rows = load_namespace_cap_rows(conn, namespace, protected_candidate_id)?;
 
     let mut evicted = vec![false; rows.len()];
     let mut evicted_count = 0usize;

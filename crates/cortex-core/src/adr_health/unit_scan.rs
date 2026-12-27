@@ -182,18 +182,38 @@ pub fn scan_active_adr_unit_conflicts_in_sqlite(
     namespace: &str,
     text: &str,
 ) -> rusqlite::Result<Vec<ShadowRelatedEvidence>> {
+    scan_active_adr_unit_conflicts_for_texts_in_sqlite(conn, namespace, &[text])
+}
+
+/// Zero-model single-query SQLite active-ADR physical-unit contradiction scan across multiple
+/// candidate texts (for example a staged shadow candidate plus its top corroborating variant
+/// siblings), enforcing the unified [`MAX_TEACH_ADR_UNIT_CONFLICTS`] (`4`) ceiling across the
+/// combined text set (`ADR-20261227-E037AA`).
+pub fn scan_active_adr_unit_conflicts_for_texts_in_sqlite(
+    conn: &Connection,
+    namespace: &str,
+    texts: &[&str],
+) -> rusqlite::Result<Vec<ShadowRelatedEvidence>> {
     let ns = namespace.trim();
     if ns.is_empty() {
         return Err(crate::db::nodes::attestation_err(
             "NAMESPACE_BOLA_DENIED: scan_active_adr_unit_conflicts_in_sqlite requires verified non-empty namespace",
         ));
     }
-    let clauses = extract_unit_bearing_clauses_for_node(
-        NodeType::Rule,
-        "",
-        text,
-        MAX_TEACH_UNIT_CLAUSES_PER_NODE,
-    );
+    let mut clauses = Vec::new();
+    let mut seen_texts: HashSet<&str> = HashSet::with_capacity(texts.len());
+    for raw in texts {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !seen_texts.insert(trimmed) {
+            continue;
+        }
+        clauses.extend(extract_unit_bearing_clauses_for_node(
+            NodeType::Rule,
+            "",
+            trimmed,
+            MAX_TEACH_UNIT_CLAUSES_PER_NODE,
+        ));
+    }
     if clauses.is_empty() {
         return Ok(Vec::new());
     }

@@ -52,6 +52,16 @@ pub fn decode_embedding_q8(blob: &[u8], expected_dim: usize) -> Option<Vec<f32>>
     Some(out)
 }
 
+/// Decode any valid non-empty `Q8_0` byte blob by inferring its vector dimension from block length,
+/// returning `None` on empty or misaligned blobs.
+pub fn decode_embedding_q8_any_dim(blob: &[u8]) -> Option<Vec<f32>> {
+    if blob.is_empty() || !blob.len().is_multiple_of(Q8_0_BLOCK_BYTES) {
+        return None;
+    }
+    let dim = (blob.len() / Q8_0_BLOCK_BYTES).checked_mul(Q8_0_BLOCK_ELEMS)?;
+    decode_embedding_q8(blob, dim)
+}
+
 /// Validate and canonicalize a UTC ISO-8601 timestamp into exact `YYYY-MM-DDTHH:MM:SSZ` format so
 /// SQLite string TTL comparisons (`expires_at <= now_iso` / `expires_at > now_iso`) match exact UTC
 /// second ordering. Accepts optional fractional seconds and `'T'` or `' '` date/time separators,

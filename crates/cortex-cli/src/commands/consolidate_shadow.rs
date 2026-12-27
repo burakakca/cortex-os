@@ -9,11 +9,13 @@ use super::common::{
 use cortex_core::Embedder;
 use cortex_core::db::SqlitePool;
 use cortex_core::db::shadow_ops::{
-    MAX_SHADOW_GENERATIONS, PriorLifecycleVerdict, RejectedBodyEmbeddingCache,
-    SHADOW_RECENT_REJECTED_SCAN_LIMIT, SemanticRejectedMatch, ShadowCandidateRow,
-    ShadowPromotionRequest, ShadowPromotionResult, UGateIngestGuard, canonicalize_shadow_utc_iso,
+    MAX_SHADOW_GENERATIONS, MAX_SHADOW_VARIANT_SIBLINGS, PriorLifecycleVerdict,
+    RejectedBodyEmbeddingCache, SHADOW_RECENT_REJECTED_SCAN_LIMIT, SemanticRejectedMatch,
+    ShadowCandidateRow, ShadowPromotionRequest, ShadowPromotionResult, StagedShadowEvidenceInput,
+    UGateIngestGuard, build_staged_shadow_evidence_json, canonicalize_shadow_utc_iso,
+    compute_shadow_corroboration_map, count_active_shadow_candidates,
     get_shadow_candidate_by_namespace_and_id, get_unpromoted_active_shadow_candidate_by_id,
-    list_recent_rejected_provisional_nodes, list_shadow_candidates,
+    list_recent_rejected_provisional_nodes, list_unpromoted_shadow_candidates,
     prune_expired_shadow_candidates, resolve_prior_lifecycle_in_tx,
     scan_semantic_rejected_matches_out_of_lock, stage_shadow_promotion,
 };
@@ -231,18 +233,16 @@ pub fn execute_dismiss_shadow_for_workspace(
             dismiss_selected_shadow_candidates_in_tx(&conn, &namespace, &selected)?;
         let shadow_pruned = prune_expired_shadow_candidates(&conn, Some(&namespace), &canon_now)
             .map_err(|e| e.to_string())?;
-        let active_shadow = list_shadow_candidates(
+        let shadow_active = count_active_shadow_candidates(&conn, &namespace, &canon_now)
+            .map_err(|e| e.to_string())?;
+        let shadow_unpromoted = list_unpromoted_shadow_candidates(
             &conn,
             &namespace,
-            Some(&canon_now),
+            &canon_now,
             SHADOW_MAX_ROWS_PER_NAMESPACE,
         )
-        .map_err(|e| e.to_string())?;
-        let shadow_active = active_shadow.len();
-        let shadow_unpromoted = active_shadow
-            .iter()
-            .filter(|r| r.promoted_mutation_id.is_none())
-            .count();
+        .map_err(|e| e.to_string())?
+        .len();
         Ok((dismissed_ids, shadow_pruned, shadow_active, shadow_unpromoted))
     })();
 
@@ -273,6 +273,15 @@ pub fn execute_dismiss_shadow_for_workspace(
     })
 }
 
+/// Sanitized corroborating non-verbatim variant sibling shown under `--show-shadow`
+/// (`ADR-20261227-E037AA`). Strictly omits raw session IDs, `dedup_hash`, and `embedding_q8`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowVariantSiblingView {
+    pub candidate_id: String,
+    pub cosine: f64,
+    pub text: String,
+}
+
 /// Sanitized read-only projection of one `shadow_rule_candidates` row for `--show-shadow`.
 /// Deliberately omits raw session IDs (`first_session_id`/`last_session_id`) and `embedding_q8`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -280,6 +289,8 @@ pub struct ShadowCandidateView {
     pub candidate_id: String,
     pub text: String,
     pub hits: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_hits: Option<i64>,
     pub verified: bool,
     pub provenance: String,
     pub decision_score: f64,
@@ -289,6 +300,8 @@ pub struct ShadowCandidateView {
     pub created_at: String,
     pub updated_at: String,
     pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variant_siblings: Vec<ShadowVariantSiblingView>,
 }
 
 /// Fetch one namespace-scoped shadow candidate for read-only inspection (`--show-shadow`).
@@ -312,10 +325,39 @@ pub(super) fn fetch_shadow_candidate_for_show(
         ));
     };
     let verified = !is_unverified_shadow_session_id(&row.first_session_id);
+    let expired = row.expires_at.as_str() <= canon_now;
+    let (effective_hits, variant_siblings) = if !expired && row.promoted_mutation_id.is_none() {
+        let unpromoted = list_unpromoted_shadow_candidates(
+            conn,
+            namespace,
+            canon_now,
+            SHADOW_MAX_ROWS_PER_NAMESPACE,
+        )
+        .map_err(|e| e.to_string())?;
+        let corrob_map = compute_shadow_corroboration_map(&unpromoted);
+        if let Some(summary) = corrob_map.get(&row.candidate_id) {
+            let eff = (summary.effective_hits > row.hit_count).then_some(summary.effective_hits);
+            let sibs = summary
+                .variant_siblings
+                .iter()
+                .map(|s| ShadowVariantSiblingView {
+                    candidate_id: s.candidate_id.clone(),
+                    cosine: (f64::from(s.cosine) * 10_000.0).round() / 10_000.0,
+                    text: s.text.clone(),
+                })
+                .collect();
+            (eff, sibs)
+        } else {
+            (None, Vec::new())
+        }
+    } else {
+        (None, Vec::new())
+    };
     Ok(ShadowCandidateView {
         candidate_id: row.candidate_id,
         text: row.text,
         hits: row.hit_count,
+        effective_hits,
         verified,
         provenance: if verified {
             "verified".to_string()
@@ -323,11 +365,12 @@ pub(super) fn fetch_shadow_candidate_for_show(
             "unverified".to_string()
         },
         decision_score: (row.decision_score * 10_000.0).round() / 10_000.0,
-        expired: row.expires_at.as_str() <= canon_now,
+        expired,
         promoted_mutation_id: row.promoted_mutation_id,
         created_at: row.created_at,
         updated_at: row.updated_at,
         expires_at: row.expires_at,
+        variant_siblings,
     })
 }
 
@@ -336,10 +379,11 @@ pub(super) struct StageShadowPrecomputed {
     pub(super) scanned_texts: HashMap<String, String>,
 }
 
-/// Pre-read stageable `--stage-shadow` candidate rows and up to 64 recent distinct rejected
-/// `PROVISIONAL` nodes strictly BEFORE opening `BEGIN IMMEDIATE`, caching each rejected node's
-/// `try_embed_query(&node.body)` embedding once across all requested IDs (`ADR-20261219-FAACBC` §3).
-/// Skips uncalibrated semantic paraphrase checks cleanly whenever `!embedder.is_neural_e5()`.
+/// Pre-read stageable `--stage-shadow` candidate rows (plus their top corroborating variant
+/// siblings) and up to 64 recent distinct rejected `PROVISIONAL` nodes strictly BEFORE opening
+/// `BEGIN IMMEDIATE`, caching each rejected node's `try_embed_query(&node.body)` embedding once
+/// across all requested IDs (`ADR-20261219-FAACBC` §3, `ADR-20261227-E037AA`). Skips uncalibrated
+/// semantic paraphrase checks cleanly whenever `!embedder.is_neural_e5()`.
 pub(super) fn precompute_stage_shadow_semantic_rejections_out_of_lock(
     conn: &Connection,
     namespace: &str,
@@ -377,16 +421,51 @@ pub(super) fn precompute_stage_shadow_semantic_rejections_out_of_lock(
         return Ok(out);
     }
 
+    let active_unpromoted = list_unpromoted_shadow_candidates(
+        conn,
+        namespace,
+        canon_now,
+        SHADOW_MAX_ROWS_PER_NAMESPACE,
+    )
+    .map_err(|e| e.to_string())?;
+    let corrob_map = compute_shadow_corroboration_map(&active_unpromoted);
+
     let local_cache = RejectedBodyEmbeddingCache::default();
+    let mut shadow_text_embeds: HashMap<&str, Vec<f32>> = HashMap::new();
     let guard = UGateIngestGuard::default();
     for row in &preview_rows {
-        let cand_vec = embedder
-            .try_embed_query(&row.text)
-            .map_err(|e| format!("failed embedding --stage-shadow candidate `{}`: {e}", row.candidate_id))?;
+        let mut texts: Vec<&str> = Vec::with_capacity(1 + MAX_SHADOW_VARIANT_SIBLINGS);
+        texts.push(row.text.as_str());
+        if let Some(summary) = corrob_map.get(&row.candidate_id) {
+            for sib in summary
+                .variant_siblings
+                .iter()
+                .take(MAX_SHADOW_VARIANT_SIBLINGS)
+            {
+                if !texts.contains(&sib.text.as_str()) {
+                    texts.push(sib.text.as_str());
+                }
+            }
+        }
+        for &txt in &texts {
+            if !shadow_text_embeds.contains_key(txt) {
+                let emb = embedder.try_embed_query(txt).map_err(|e| {
+                    format!(
+                        "failed embedding --stage-shadow candidate `{}`: {e}",
+                        row.candidate_id
+                    )
+                })?;
+                shadow_text_embeds.insert(txt, emb);
+            }
+        }
+        let emb_refs: Vec<&[f32]> = texts
+            .iter()
+            .map(|t| shadow_text_embeds[t].as_slice())
+            .collect();
         let matches = scan_semantic_rejected_matches_out_of_lock(
             &recent_rejected,
-            &[row.text.as_str()],
-            &[cand_vec.as_slice()],
+            &texts,
+            &emb_refs,
             embedder,
             &local_cache,
             &guard,
@@ -399,31 +478,64 @@ pub(super) fn precompute_stage_shadow_semantic_rejections_out_of_lock(
     Ok(out)
 }
 
+pub(super) struct StageShadowTxCtx<'a> {
+    pub(super) namespace: &'a str,
+    pub(super) selected: &'a [ShadowCandidateRow],
+    pub(super) unpromoted_snapshot: &'a [ShadowCandidateRow],
+    pub(super) precomputed_semantic_rejections: &'a HashMap<String, Vec<SemanticRejectedMatch>>,
+    pub(super) model_id: &'a str,
+    pub(super) now_iso: &'a str,
+    pub(super) canon_now: &'a str,
+}
+
 pub(super) fn stage_selected_shadow_candidates_in_tx(
     conn: &Connection,
-    namespace: &str,
-    selected: &[ShadowCandidateRow],
-    precomputed_semantic_rejections: &HashMap<String, Vec<SemanticRejectedMatch>>,
-    model_id: &str,
-    now_iso: &str,
-    canon_now: &str,
+    ctx: &StageShadowTxCtx<'_>,
 ) -> Result<Vec<String>, String> {
-    let cooldown_now = now_iso.trim();
+    let cooldown_now = ctx.now_iso.trim();
+    let corrob_map = compute_shadow_corroboration_map(ctx.unpromoted_snapshot);
+    let mut promoted_in_tx: HashSet<String> = HashSet::new();
     let mut staged_ids = Vec::new();
-    for row in selected {
-        let corroborated = row.hit_count >= SHADOW_PROMOTE_HIT_THRESHOLD;
+    for row in ctx.selected {
+        let summary_opt = corrob_map.get(&row.candidate_id);
+        let effective_hits = summary_opt.map_or(row.hit_count, |s| s.effective_hits);
+        let all_variants = summary_opt
+            .map(|s| s.variant_siblings.as_slice())
+            .unwrap_or(&[]);
+        let evidence_variants: Vec<_> = all_variants
+            .iter()
+            .filter(|s| !promoted_in_tx.contains(&s.candidate_id))
+            .cloned()
+            .collect();
+        let verified = !is_unverified_shadow_session_id(&row.first_session_id);
+        let corroborated = verified && effective_hits >= SHADOW_PROMOTE_HIT_THRESHOLD;
+        let variant_note = if evidence_variants.len() > MAX_SHADOW_VARIANT_SIBLINGS {
+            format!(
+                " variants={} shown_variants={MAX_SHADOW_VARIANT_SIBLINGS}",
+                evidence_variants.len()
+            )
+        } else if !evidence_variants.is_empty() {
+            format!(" variants={}", evidence_variants.len())
+        } else {
+            String::new()
+        };
         let reason = format!(
-            "[consolidation:shadow_candidate] Staged Tier-2 shadow candidate {} (manual_selection=true hits={} corroborated={} score={:.2})",
-            row.candidate_id, row.hit_count, corroborated, row.decision_score
+            "[consolidation:shadow_candidate] Staged Tier-2 shadow candidate {} (manual_selection=true hits={effective_hits} corroborated={corroborated}{variant_note} score={:.2})",
+            row.candidate_id, row.decision_score
         );
         // Explicit human `--stage-shadow` is NEVER blocked by the passive 30-day cooldown, but
         // still surfaces cap-exempt `prior_rejection` / `prior_deprecation` context for review.
+        let top_variant_dedup = evidence_variants
+            .first()
+            .or_else(|| all_variants.first())
+            .map(|s| s.dedup_hash.as_str())
+            .filter(|h| !h.is_empty() && *h != row.dedup_hash.as_str());
         let lifecycle = resolve_prior_lifecycle_in_tx(
             conn,
-            namespace,
+            ctx.namespace,
             &row.dedup_hash,
-            None,
-            precomputed_semantic_rejections
+            top_variant_dedup,
+            ctx.precomputed_semantic_rejections
                 .get(&row.candidate_id)
                 .map(Vec::as_slice),
             cooldown_now,
@@ -435,36 +547,42 @@ pub(super) fn stage_selected_shadow_candidates_in_tx(
             | PriorLifecycleVerdict::PriorDeprecation { evidence } => Some(evidence),
             PriorLifecycleVerdict::None => None,
         };
-        let adr_unit_ev = cortex_core::exocortex_teach::scan_active_adr_unit_conflicts_in_sqlite(
-            conn, namespace, &row.text,
+        let mut unit_texts: Vec<&str> = Vec::with_capacity(1 + MAX_SHADOW_VARIANT_SIBLINGS);
+        unit_texts.push(row.text.as_str());
+        for sib in evidence_variants.iter().take(MAX_SHADOW_VARIANT_SIBLINGS) {
+            unit_texts.push(sib.text.as_str());
+        }
+        let adr_unit_ev =
+            cortex_core::exocortex_teach::scan_active_adr_unit_conflicts_for_texts_in_sqlite(
+                conn,
+                ctx.namespace,
+                &unit_texts,
+            )
+            .map_err(|e| e.to_string())?;
+        let related_json = build_staged_shadow_evidence_json(
+            conn,
+            &StagedShadowEvidenceInput {
+                namespace: ctx.namespace,
+                target: row,
+                variant_siblings: &evidence_variants,
+                prior_lifecycle: prior_evidence.as_ref(),
+                adr_unit_conflicts: &adr_unit_ev,
+                related_verified: &[],
+                canon_now: ctx.canon_now,
+            },
         )
         .map_err(|e| e.to_string())?;
-        let mut related_entries = Vec::with_capacity(usize::from(prior_evidence.is_some()) + adr_unit_ev.len());
-        let mut seen_rel_uids: HashSet<String> = HashSet::new();
-        if let Some(ev) = prior_evidence
-            && seen_rel_uids.insert(ev.uid.clone())
-        {
-            related_entries.push(ev);
-        }
-        for ev in adr_unit_ev {
-            if seen_rel_uids.insert(ev.uid.clone()) {
-                related_entries.push(ev);
-            }
-        }
-        let related_json = (!related_entries.is_empty())
-            .then(|| serde_json::to_string(&related_entries).ok())
-            .flatten();
         let eff_mut_id = match stage_shadow_promotion(
             conn,
             &ShadowPromotionRequest {
-                namespace,
+                namespace: ctx.namespace,
                 dedup_hash: &row.dedup_hash,
                 text: &row.text,
-                model_id,
+                model_id: ctx.model_id,
                 actor: "cortex_consolidate_shadow",
                 reason: &reason,
                 related_candidates_json: related_json.as_deref(),
-                now_iso: canon_now,
+                now_iso: ctx.canon_now,
             },
         )
         .map_err(|e| e.to_string())?
@@ -488,9 +606,10 @@ pub(super) fn stage_selected_shadow_candidates_in_tx(
         conn.execute(
             "UPDATE shadow_rule_candidates SET promoted_mutation_id = ?3, updated_at = ?4
              WHERE candidate_id = ?1 AND namespace = ?2 AND promoted_mutation_id IS NULL",
-            params![row.candidate_id, namespace, eff_mut_id, canon_now],
+            params![row.candidate_id, ctx.namespace, eff_mut_id, ctx.canon_now],
         )
         .map_err(|e| e.to_string())?;
+        promoted_in_tx.insert(row.candidate_id.clone());
     }
     Ok(staged_ids)
 }
@@ -647,14 +766,18 @@ mod tests {
         .unwrap()
         .expect("load shadow");
 
+        let empty_map = HashMap::new();
         let staged = stage_selected_shadow_candidates_in_tx(
             &conn,
-            ns,
-            &[row],
-            &HashMap::new(),
-            "deterministic-fnv1a-v1",
-            "2026-12-25T10:00:00Z",
-            "2026-12-25T10:00:00Z",
+            &StageShadowTxCtx {
+                namespace: ns,
+                selected: std::slice::from_ref(&row),
+                unpromoted_snapshot: std::slice::from_ref(&row),
+                precomputed_semantic_rejections: &empty_map,
+                model_id: "deterministic-fnv1a-v1",
+                now_iso: "2026-12-25T10:00:00Z",
+                canon_now: "2026-12-25T10:00:00Z",
+            },
         )
         .expect("stage shadow");
         assert_eq!(staged.len(), 1);

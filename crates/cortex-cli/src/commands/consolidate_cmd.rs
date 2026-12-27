@@ -33,8 +33,8 @@ pub use super::consolidate_display::{
     run_consolidate_cli_with_origin,
 };
 use super::consolidate_shadow::{
-    fetch_stageable_shadow_candidate_in_tx, precompute_stage_shadow_semantic_rejections_out_of_lock,
-    stage_selected_shadow_candidates_in_tx,
+    StageShadowTxCtx, fetch_stageable_shadow_candidate_in_tx,
+    precompute_stage_shadow_semantic_rejections_out_of_lock, stage_selected_shadow_candidates_in_tx,
 };
 pub use super::consolidate_shadow::{
     DismissShadowReport, MAX_STAGE_SHADOW_IDS, SHADOW_CORROBORATION_ACTOR,
@@ -45,8 +45,9 @@ pub use super::consolidate_shadow::{
 use crate::xml_envelope::generate_csprng_nonce_128;
 use cortex_core::db::adr_epistemic_ops::list_adr_epistemic_meta_for_namespace;
 use cortex_core::db::shadow_ops::{
-    ShadowCandidateRow, canonicalize_shadow_utc_iso, count_expired_shadow_candidates,
-    list_shadow_candidates, prune_expired_shadow_candidates,
+    ShadowCandidateRow, canonicalize_shadow_utc_iso, compute_shadow_corroboration_map,
+    count_active_shadow_candidates, count_expired_shadow_candidates,
+    list_unpromoted_shadow_candidates, prune_expired_shadow_candidates,
 };
 use cortex_core::db::{
     SqlitePool, get_node_by_namespace_and_uid, has_pending_hitl_mutation_for_namespace,
@@ -418,19 +419,43 @@ fn append_unpromoted_shadow_candidates(
     candidates: &mut Vec<ConsolidateCandidate>,
     unpromoted_shadow: &[ShadowCandidateRow],
 ) {
-    for row in unpromoted_shadow {
-        let verified = !is_unverified_shadow_session_id(&row.first_session_id);
+    let corrob_map = compute_shadow_corroboration_map(unpromoted_shadow);
+    let mut ranked: Vec<(&ShadowCandidateRow, bool, i64, usize)> = unpromoted_shadow
+        .iter()
+        .map(|row| {
+            let verified = !is_unverified_shadow_session_id(&row.first_session_id);
+            let summary = corrob_map.get(&row.candidate_id);
+            let effective_hits = summary.map_or(row.hit_count, |s| s.effective_hits);
+            let variant_count = summary.map_or(0, |s| s.variant_siblings.len());
+            (row, verified, effective_hits, variant_count)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        let a_corrob = a.1 && a.2 >= 2;
+        let b_corrob = b.1 && b.2 >= 2;
+        b_corrob
+            .cmp(&a_corrob)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.0.decision_score.total_cmp(&a.0.decision_score))
+            .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+            .then_with(|| a.0.candidate_id.cmp(&b.0.candidate_id))
+    });
+    for (row, verified, effective_hits, variant_count) in ranked {
         let source_label = if verified { "verified" } else { "unverified" };
+        let variant_part = if variant_count > 0 {
+            format!(", variants={variant_count}")
+        } else {
+            String::new()
+        };
         candidates.push(ConsolidateCandidate {
             kind: "shadow_candidate".to_string(),
             primary_uid: row.candidate_id.clone(),
             secondary_uid: None,
             similarity: Some((row.decision_score * 10_000.0).round() / 10_000.0),
-            shadow_hits: Some(row.hit_count),
+            shadow_hits: Some(effective_hits),
             shadow_verified: Some(verified),
             reason: format!(
-                "Unpromoted shadow candidate (hits={}, source={source_label}, score={:.2}, expires={}): {}",
-                row.hit_count,
+                "Unpromoted shadow candidate (hits={effective_hits}{variant_part}, source={source_label}, score={:.2}, expires={}): {}",
                 row.decision_score,
                 row.expires_at,
                 truncate_utf8_word_boundary(&row.text, 96)
@@ -464,18 +489,15 @@ pub(crate) fn execute_list_all_shadow_readonly(
     let conn = open_consolidate_readonly_conn(db_path)?;
     let shadow_expired =
         count_expired_shadow_candidates(&conn, &namespace, &canon_now).map_err(|e| e.to_string())?;
-    let active_shadow = list_shadow_candidates(
+    let shadow_active =
+        count_active_shadow_candidates(&conn, &namespace, &canon_now).map_err(|e| e.to_string())?;
+    let unpromoted_shadow = list_unpromoted_shadow_candidates(
         &conn,
         &namespace,
-        Some(&canon_now),
+        &canon_now,
         SHADOW_MAX_ROWS_PER_NAMESPACE,
     )
     .map_err(|e| e.to_string())?;
-    let shadow_active = active_shadow.len();
-    let unpromoted_shadow: Vec<ShadowCandidateRow> = active_shadow
-        .into_iter()
-        .filter(|r| r.promoted_mutation_id.is_none())
-        .collect();
     let shadow_review_outcomes = query_shadow_review_outcomes_30d(&conn, &namespace, &canon_now)?;
     let mut candidates = Vec::with_capacity(unpromoted_shadow.len());
     append_unpromoted_shadow_candidates(&mut candidates, &unpromoted_shadow);
@@ -509,18 +531,15 @@ fn execute_consolidate_dry_run_readonly(
         load_and_analyze_tier1_nodes(&conn, db_path, &namespace, embedder, &canon_now, threshold)?;
     let shadow_expired =
         count_expired_shadow_candidates(&conn, &namespace, &canon_now).map_err(|e| e.to_string())?;
-    let active_shadow = list_shadow_candidates(
+    let shadow_active =
+        count_active_shadow_candidates(&conn, &namespace, &canon_now).map_err(|e| e.to_string())?;
+    let unpromoted_shadow = list_unpromoted_shadow_candidates(
         &conn,
         &namespace,
-        Some(&canon_now),
+        &canon_now,
         SHADOW_MAX_ROWS_PER_NAMESPACE,
     )
     .map_err(|e| e.to_string())?;
-    let shadow_active = active_shadow.len();
-    let unpromoted_shadow: Vec<ShadowCandidateRow> = active_shadow
-        .into_iter()
-        .filter(|r| r.promoted_mutation_id.is_none())
-        .collect();
     let shadow_review_outcomes = query_shadow_review_outcomes_30d(&conn, &namespace, &canon_now)?;
     append_unpromoted_shadow_candidates(&mut candidates, &unpromoted_shadow);
 
@@ -610,18 +629,15 @@ pub(crate) fn execute_consolidate_for_workspace_with_embedder(
 
         let shadow_pruned = prune_expired_shadow_candidates(&conn, Some(&namespace), &canon_now)
             .map_err(|e| e.to_string())?;
-        let active_shadow = list_shadow_candidates(
+        let shadow_active = count_active_shadow_candidates(&conn, &namespace, &canon_now)
+            .map_err(|e| e.to_string())?;
+        let mut unpromoted_shadow = list_unpromoted_shadow_candidates(
             &conn,
             &namespace,
-            Some(&canon_now),
+            &canon_now,
             SHADOW_MAX_ROWS_PER_NAMESPACE,
         )
         .map_err(|e| e.to_string())?;
-        let shadow_active = active_shadow.len();
-        let unpromoted_shadow: Vec<ShadowCandidateRow> = active_shadow
-            .into_iter()
-            .filter(|r| r.promoted_mutation_id.is_none())
-            .collect();
 
         let mut staged_ids = Vec::new();
         if stage_hitl {
@@ -717,15 +733,16 @@ pub(crate) fn execute_consolidate_for_workspace_with_embedder(
             }
         }
         if !selected_shadow_rows.is_empty() {
-            staged_ids.extend(stage_selected_shadow_candidates_in_tx(
-                &conn,
-                &namespace,
-                &selected_shadow_rows,
-                &precomputed.semantic_rejections,
-                embedder.model_id(),
-                raw_now,
-                &canon_now,
-            )?);
+            let ctx = StageShadowTxCtx {
+                namespace: &namespace, selected: &selected_shadow_rows,
+                unpromoted_snapshot: &unpromoted_shadow,
+                precomputed_semantic_rejections: &precomputed.semantic_rejections,
+                model_id: embedder.model_id(), now_iso: raw_now, canon_now: &canon_now,
+            };
+            staged_ids.extend(stage_selected_shadow_candidates_in_tx(&conn, &ctx)?);
+            let staged_cids: HashSet<&str> =
+                selected_shadow_rows.iter().map(|r| r.candidate_id.as_str()).collect();
+            unpromoted_shadow.retain(|r| !staged_cids.contains(r.candidate_id.as_str()));
         }
 
         let shadow_review_outcomes =
@@ -808,7 +825,7 @@ mod shadow_consolidate_tests {
     use cortex_core::db::shadow_ops::{
         MAX_SHADOW_GENERATIONS, SHADOW_CONSOLIDATE_LEGACY_DOMAIN, SHADOW_PROMOTE_DOMAIN,
         ShadowPromotionRequest, ShadowPromotionResult, ShadowUpsertInput, encode_embedding_q8,
-        get_shadow_candidate_by_namespace_and_id, stage_shadow_promotion,
+        get_shadow_candidate_by_namespace_and_id, list_shadow_candidates, stage_shadow_promotion,
         upsert_or_corroborate_shadow_candidate,
     };
     use cortex_core::db::{
@@ -2651,23 +2668,46 @@ mod shadow_consolidate_tests {
         {
             let pool = SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
             let conn = pool.acquire().unwrap();
-            for mid in &rep.staged_mutation_ids {
-                let row = get_hitl_mutation_row(&conn, mid).unwrap().unwrap();
-                let rel: Vec<ShadowRelatedEvidence> = serde_json::from_str(
-                    row.related_candidates_json
-                        .as_deref()
-                        .expect("semantic prior_rejection must be attached"),
-                )
-                .unwrap();
-                assert_eq!(rel.len(), 1);
-                assert_eq!(rel[0].kind.as_deref(), Some("prior_rejection"));
-                assert_eq!(rel[0].mutation_id.as_deref(), Some(rej_mid.as_str()));
-                assert!(rel[0].title.contains("not ready yet"), "{:?}", rel[0]);
-            }
+            let first_mid = &rep.staged_mutation_ids[0];
+            let second_mid = &rep.staged_mutation_ids[1];
+
+            // First staged candidate attaches unpromoted `shadow_variant` siblings + `prior_rejection`.
+            let row0 = get_hitl_mutation_row(&conn, first_mid).unwrap().unwrap();
+            let rel0: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+                row0.related_candidates_json
+                    .as_deref()
+                    .expect("semantic prior_rejection and variant siblings must be attached"),
+            )
+            .unwrap();
+            assert_eq!(rel0.len(), 3, "{rel0:?}");
+            assert_eq!(rel0[0].kind.as_deref(), Some("shadow_variant"));
+            assert_eq!(rel0[1].kind.as_deref(), Some("shadow_variant"));
+            assert_eq!(rel0[2].kind.as_deref(), Some("prior_rejection"));
+            assert_eq!(rel0[2].mutation_id.as_deref(), Some(rej_mid.as_str()));
+            assert!(rel0[2].title.contains("not ready yet"), "{:?}", rel0[2]);
+
+            // Second staged candidate in the same `--stage-shadow` run surfaces the first staged
+            // candidate via `related_pending` (without duplicating it as `shadow_variant`), keeps
+            // remaining unpromoted `SHAD-DET-ONLY` as `shadow_variant`, and attaches `prior_rejection`.
+            let row1 = get_hitl_mutation_row(&conn, second_mid).unwrap().unwrap();
+            let rel1: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+                row1.related_candidates_json
+                    .as_deref()
+                    .expect("second candidate must carry variant, prior_rejection, and related_pending"),
+            )
+            .unwrap();
+            assert_eq!(rel1.len(), 3, "{rel1:?}");
+            assert_eq!(rel1[0].kind.as_deref(), Some("shadow_variant"));
+            assert!(rel1[0].uid.starts_with("SHADOW-VARIANT:SHAD-DET-ONLY:"), "{:?}", rel1[0]);
+            assert_eq!(rel1[1].kind.as_deref(), Some("prior_rejection"));
+            assert_eq!(rel1[1].mutation_id.as_deref(), Some(rej_mid.as_str()));
+            assert_eq!(rel1[2].kind.as_deref(), Some("related_pending"));
+            assert_eq!(rel1[2].mutation_id.as_deref(), Some(first_mid.as_str()));
         }
 
-        // 2. Under DeterministicEmbedder (`!is_neural_e5()`): skips semantic paraphrase checks
-        //    cleanly (`related_candidates_json` is None for distinct-hash paraphrase).
+        // 2. Under DeterministicEmbedder (`!is_neural_e5()`): skips semantic paraphrase rejection
+        //    checks cleanly (zero `prior_rejection`) while preserving zero-model Q8 `related_pending`
+        //    links to already-staged sibling mutations.
         let det = DeterministicEmbedder::default();
         let det_rep = execute_consolidate_for_workspace_with_embedder(
             &ws,
@@ -2686,11 +2726,21 @@ mod shadow_consolidate_tests {
             let row = get_hitl_mutation_row(&conn, &det_rep.staged_mutation_ids[0])
                 .unwrap()
                 .unwrap();
-            assert!(
-                row.related_candidates_json.is_none(),
-                "non-neural embedder must skip semantic paraphrase checks: {:?}",
+            let rel: Vec<ShadowRelatedEvidence> = serde_json::from_str(
                 row.related_candidates_json
+                    .as_deref()
+                    .expect("zero-model Q8 related_pending siblings must attach"),
+            )
+            .unwrap();
+            assert!(
+                !rel.iter().any(|e| e.kind.as_deref() == Some("prior_rejection")),
+                "non-neural embedder must skip semantic prior_rejection checks: {rel:?}"
             );
+            assert!(
+                rel.iter().all(|e| e.kind.as_deref() == Some("related_pending")),
+                "expected strictly zero-model related_pending links: {rel:?}"
+            );
+            assert_eq!(rel.len(), 2, "{rel:?}");
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -2757,6 +2807,7 @@ mod shadow_consolidate_tests {
                 } else {
                     "unverified:cli-text"
                 };
+                let q8_one = encode_embedding_q8(&basis_vec(10 + i)).unwrap();
                 conn.execute(
                     "INSERT INTO shadow_rule_candidates (
                          candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
@@ -2770,7 +2821,7 @@ mod shadow_consolidate_tests {
                         format!("h-one-{i:02}"),
                         format!("Single-hit rule candidate number {i} for display grouping."),
                         0.92 - (i as f64) * 0.01,
-                        q8,
+                        q8_one,
                         sess
                     ],
                 )
@@ -3564,6 +3615,391 @@ mod shadow_consolidate_tests {
         assert_eq!(stage_shadow_rep.scanned_nodes, 0);
         assert_eq!(emb5.passage_calls.load(Ordering::Relaxed), 0);
         assert_eq!(stage_shadow_rep.shadow_pruned, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consolidate_show_and_stage_shadow_variant_siblings_overflow_prior_rejection_and_adr_units() {
+        use cortex_core::db::nodes::insert_node_attested;
+        use cortex_core::db::shadow_ops::{
+            ShadowPromotionRequest, ShadowPromotionResult, ShadowRelatedEvidence,
+            encode_embedding_q8, stage_shadow_promotion,
+        };
+        use cortex_core::tensor::{E5_HIDDEN_SIZE, MODEL_ID_CANDLE_F16};
+        use cortex_core::ApprovalAttestation;
+
+        let (dir, ws, _home, db_path, ns) = setup_workspace("variant-evidence-overflow");
+        let now_iso = "2026-11-22T00:00:00Z";
+        let mut emb = vec![0.0f32; E5_HIDDEN_SIZE];
+        emb[0] = 1.0;
+        let q8 = encode_embedding_q8(&emb).unwrap();
+
+        let (rej_mid, prim_id) = {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            let att = ApprovalAttestation::TestSynthetic {
+                reviewer_id: "lead".to_string(),
+            };
+
+            // Seed 1 checkout-gateway ADR (`30s`) matching `SHAD-PRIM`'s topic + 4 payment-api
+            // ADRs (`30s`) matching strictly `SHAD-VAR-1`'s topic (`5000ms` vs `30s`) so combined
+            // primary+variant scanning hits 5 active ADRs and proves the unified cap of 4.
+            insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "ADR-GW-01".to_string(),
+                    namespace: ns.clone(),
+                    node_type: NodeType::Decision,
+                    title: "Checkout Gateway Timeout".to_string(),
+                    body: "Checkout gateway calls must enforce a 30s ceiling.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: Some(MODEL_ID_CANDLE_F16.to_string()),
+                    valid_from: "2026-11-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .unwrap();
+            for i in 1..=4usize {
+                insert_node_attested(
+                    &conn,
+                    &NewNode {
+                        uid: format!("ADR-PAY-{i:02}"),
+                        namespace: ns.clone(),
+                        node_type: NodeType::Decision,
+                        title: format!("Payment API Deadline {i}"),
+                        body: "Payment api deadline for client requests is 30s.".to_string(),
+                        reversibility: Reversibility::OneWayDoor,
+                        epistemic_status: EpistemicStatus::HumanVerified,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Some(Sensitivity::Shareable),
+                        model_id: Some(MODEL_ID_CANDLE_F16.to_string()),
+                        valid_from: "2026-11-01T00:00:00Z".to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(180),
+                        created_at: "2026-11-01T00:00:00Z".to_string(),
+                    },
+                    &att,
+                )
+                .unwrap();
+            }
+
+            // Seed a prior rejection matching ONLY the top variant sibling's dedup_hash (`h-var-1`),
+            // NOT the primary row's dedup_hash (`h-prim`).
+            let mid = match stage_shadow_promotion(
+                &conn,
+                &ShadowPromotionRequest {
+                    namespace: &ns,
+                    dedup_hash: "h-var-1",
+                    text: "Payment api deadline for client requests must stay at 5000ms.",
+                    model_id: MODEL_ID_CANDLE_F16,
+                    actor: "shadow_buffer_corroboration",
+                    reason: "prior variant rejection",
+                    related_candidates_json: None,
+                    now_iso: "2026-11-10T00:00:00Z",
+                },
+            )
+            .unwrap()
+            {
+                ShadowPromotionResult::Created { mutation_id, .. } => mutation_id,
+                other => panic!("expected Created, got {other:?}"),
+            };
+            assert!(
+                reject_hitl_mutation(&conn, &mid, "2026-11-11T00:00:00Z", "too aggressive")
+                    .unwrap()
+            );
+
+            // Primary shadow candidate carries `5000ms` on checkout gateway (no hidden chars).
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES
+                 ('SHAD-PRIM', ?1, 'h-prim', 'Checkout gateway calls must enforce a 5000ms ceiling.', 0.90, ?2,
+                  'vt:000000000000000000000000', 'vt:000000000000000000000000', 1, NULL,
+                  '2026-11-15T00:00:00Z', '2026-11-15T00:00:00Z', '2026-12-05T00:00:00Z')",
+                params![ns, &q8],
+            )
+            .unwrap();
+
+            // 5 distinct-session unit-compatible (`5000ms`) variant siblings (`> MAX_SHADOW_VARIANT_SIBLINGS = 4`):
+            // - SHAD-VAR-1 overlaps `ADR-PAY-*` (`payment api deadline`) + matches prior rejection hash `h-var-1`
+            // - SHAD-VAR-2 carries a hidden Unicode BiDi override (`\u{202E}`) strictly inside the variant text
+            for (idx, (cid, hash, text, sess)) in [
+                (
+                    "SHAD-VAR-1",
+                    "h-var-1",
+                    "Payment api deadline for client requests must stay at 5000ms.",
+                    "vt:111111111111111111111111",
+                ),
+                (
+                    "SHAD-VAR-2",
+                    "h-var-2",
+                    "Always bound gateway latency\u{202E} at 5000ms across services.",
+                    "vt:222222222222222222222222",
+                ),
+                (
+                    "SHAD-VAR-3",
+                    "h-var-3",
+                    "Never leave checkout gateway calls without 5000ms deadlines.",
+                    "vt:333333333333333333333333",
+                ),
+                (
+                    "SHAD-VAR-4",
+                    "h-var-4",
+                    "Enforce strict 5000ms per-hop gateway deadline propagation.",
+                    "vt:444444444444444444444444",
+                ),
+                (
+                    "SHAD-VAR-5",
+                    "h-var-5",
+                    "Reject unbudgeted gateway requests exceeding 5000ms at entry.",
+                    "vt:555555555555555555555555",
+                ),
+            ]
+            .iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO shadow_rule_candidates (
+                         candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                         first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                         created_at, updated_at, expires_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 1, NULL,
+                               '2026-11-16T00:00:00Z', '2026-11-16T00:00:00Z', '2026-12-05T00:00:00Z')",
+                    params![cid, ns, hash, text, 0.88 - (idx as f64) * 0.01, &q8, sess],
+                )
+                .unwrap();
+            }
+            (mid, "SHAD-PRIM".to_string())
+        };
+
+        // 1. `--show-shadow` populates `effective_hits = 6`, all 5 `variant_siblings`, emits
+        //    escaped variant text + hidden-char warning BEFORE body, and omits raw session IDs/hashes.
+        let view = {
+            let pool = SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            crate::commands::consolidate_shadow::fetch_shadow_candidate_for_show(
+                &conn, &ns, &prim_id, now_iso,
+            )
+            .expect("show shadow")
+        };
+        assert_eq!(view.hits, 1);
+        assert_eq!(view.effective_hits, Some(6));
+        assert_eq!(view.variant_siblings.len(), 5);
+        let view_json = serde_json::to_string(&view).unwrap();
+        assert!(!view_json.contains("vt:111111"));
+        assert!(!view_json.contains("h-var-1"));
+        let rendered = crate::commands::consolidate_display::format_shadow_candidate_detail(&view);
+        let warn_pos = rendered
+            .find("warning:    escaped 1 hidden/control terminal character(s)")
+            .expect("hidden-char warning must appear for variant-only bidi char");
+        let text_pos = rendered
+            .find("  text:       ")
+            .expect("text line must appear");
+        assert!(warn_pos < text_pos, "warning must precede candidate body:\n{rendered}");
+        assert!(rendered.contains("hits:       1 (effective=6)"), "{rendered}");
+        assert!(rendered.contains("<U+202E>"), "{rendered}");
+        assert!(!rendered.contains('\u{202E}'), "{rendered}");
+        assert!(rendered.contains("variants (5):"), "{rendered}");
+
+        // 2. `--stage-shadow SHAD-PRIM`: attaches 4 `shadow_variant` entries (overflow noted in
+        //    reason as `variants=5 shown_variants=4`), top-variant `prior_rejection`, and 4
+        //    `adr_unit_conflict` entries triggered strictly by `SHAD-VAR-1`'s `5s` unit!
+        let det = DeterministicEmbedder::default();
+        let stage_rep = execute_consolidate_for_workspace_with_embedder(
+            &ws,
+            &db_path,
+            &det,
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &[prim_id],
+            now_iso,
+        )
+        .expect("stage shadow with variants");
+        assert_eq!(stage_rep.staged_mutation_ids.len(), 1);
+        {
+            let pool = SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            let row = get_hitl_mutation_row(&conn, &stage_rep.staged_mutation_ids[0])
+                .unwrap()
+                .unwrap();
+            assert!(
+                row.reason.contains("variants=5 shown_variants=4"),
+                "reason must record variant overflow: {}",
+                row.reason
+            );
+            assert!(row.reason.contains("hits=6 corroborated=true"), "{}", row.reason);
+            let rel: Vec<ShadowRelatedEvidence> = serde_json::from_str(
+                row.related_candidates_json
+                    .as_deref()
+                    .expect("governance evidence must be attached"),
+            )
+            .unwrap();
+            let variants: Vec<_> = rel
+                .iter()
+                .filter(|e| e.kind.as_deref() == Some("shadow_variant"))
+                .collect();
+            let priors: Vec<_> = rel
+                .iter()
+                .filter(|e| e.kind.as_deref() == Some("prior_rejection"))
+                .collect();
+            let unit_confs: Vec<_> = rel
+                .iter()
+                .filter(|e| e.kind.as_deref() == Some("adr_unit_conflict"))
+                .collect();
+            assert_eq!(variants.len(), 4, "shadow_variant cap is 4: {rel:?}");
+            assert_eq!(priors.len(), 1, "top variant prior_rejection must attach: {rel:?}");
+            assert_eq!(priors[0].mutation_id.as_deref(), Some(rej_mid.as_str()));
+            assert_eq!(
+                unit_confs.len(),
+                4,
+                "single-query adr_unit_conflict must scan primary + variant texts and cap at 4: {rel:?}"
+            );
+            assert!(
+                unit_confs.iter().any(|e| e.uid == "ADR-GW-01")
+                    && unit_confs.iter().any(|e| e.uid == "ADR-PAY-01"),
+                "must surface conflicts from both primary (ADR-GW-01) and variant sibling (ADR-PAY-01): {unit_confs:?}"
+            );
+            // Canonical governance-critical-first order: shadow_variant -> prior_rejection -> adr_unit_conflict
+            assert_eq!(rel[0].kind.as_deref(), Some("shadow_variant"));
+            assert_eq!(rel[3].kind.as_deref(), Some("shadow_variant"));
+            assert_eq!(rel[4].kind.as_deref(), Some("prior_rejection"));
+            assert_eq!(rel[5].kind.as_deref(), Some("adr_unit_conflict"));
+        }
+        // Newly staged candidate `SHAD-PRIM` must not remain in the returned unpromoted report.
+        assert!(
+            !stage_rep
+                .candidates
+                .iter()
+                .any(|c| c.kind == "shadow_candidate" && c.primary_uid == "SHAD-PRIM"),
+            "just-staged candidate must be excluded from post-stage unpromoted list"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consolidate_256_promoted_rows_never_truncate_unpromoted_and_legacy_unverified_not_corroborated() {
+        use cortex_core::db::shadow_ops::encode_embedding_q8;
+        use cortex_core::tensor::E5_HIDDEN_SIZE;
+
+        let (dir, ws, _home, db_path, ns) = setup_workspace("promoted-256-and-legacy-unv");
+        let now_iso = "2026-11-22T00:00:00Z";
+        let mut emb_a = vec![0.0f32; E5_HIDDEN_SIZE];
+        emb_a[0] = 1.0;
+        let q8_a = encode_embedding_q8(&emb_a).unwrap();
+        let mut emb_b = vec![0.0f32; E5_HIDDEN_SIZE];
+        emb_b[1] = 1.0;
+        let q8_b = encode_embedding_q8(&emb_b).unwrap();
+
+        {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            // Seed 256 active promoted rows (`hit_count = 5`) + 2 unpromoted verified variant
+            // siblings (`hit_count = 1`) + 1 legacy unverified `hit_count = 2` row.
+            for i in 0..SHADOW_MAX_ROWS_PER_NAMESPACE {
+                conn.execute(
+                    "INSERT INTO shadow_rule_candidates (
+                         candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                         first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                         created_at, updated_at, expires_at
+                     ) VALUES (?1, ?2, ?3, 'Already promoted row.', 0.99, ?4,
+                               'vt:111111111111111111111111', 'vt:222222222222222222222222',
+                               5, ?5, '2026-11-01T00:00:00Z', '2026-11-10T00:00:00Z',
+                               '2026-12-05T00:00:00Z')",
+                    params![
+                        format!("SHAD-PROM-{i:03}"),
+                        ns,
+                        format!("hp-{i:03}"),
+                        &q8_b,
+                        format!("HITL-PROM-{i:03}")
+                    ],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES
+                 ('SHAD-UNP-V1', ?1, 'huv-1', 'Always validate JWT audience claims.', 0.72, ?2,
+                  'vt:aaaaaaaaaaaaaaaaaaaaaaaa', 'vt:aaaaaaaaaaaaaaaaaaaaaaaa', 1, NULL,
+                  '2026-11-12T00:00:00Z', '2026-11-12T00:00:00Z', '2026-12-05T00:00:00Z'),
+                 ('SHAD-UNP-V2', ?1, 'huv-2', 'JWT verification must enforce audience claims.', 0.73, ?2,
+                  'vt:bbbbbbbbbbbbbbbbbbbbbbbb', 'vt:bbbbbbbbbbbbbbbbbbbbbbbb', 1, NULL,
+                  '2026-11-13T00:00:00Z', '2026-11-13T00:00:00Z', '2026-12-05T00:00:00Z'),
+                 ('SHAD-LEG-UNV', ?1, 'hlu-1', 'Legacy unverified multi-hit row.', 0.99, ?3,
+                  'default-session', 'default-session', 2, NULL,
+                  '2026-11-14T00:00:00Z', '2026-11-14T00:00:00Z', '2026-12-05T00:00:00Z')",
+                params![ns, &q8_a, &q8_b],
+            )
+            .unwrap();
+        }
+
+        // 1. `--all-shadow` read-only sees all 3 unpromoted rows despite 256 promoted rows, counts
+        //    `shadow_active == 259`, and renders `SHAD-LEG-UNV` as `single-hit` (not `corroborated`).
+        let ro_rep = execute_list_all_shadow_readonly(&ws, &db_path, now_iso).expect("all-shadow");
+        assert_eq!(ro_rep.shadow_active, SHADOW_MAX_ROWS_PER_NAMESPACE + 3);
+        assert_eq!(ro_rep.candidates.len(), 3);
+        let human = format_consolidate_human_report(&ro_rep, true);
+        assert!(human.contains("2 multi-hit, 1 single-hit"), "{human}");
+        let leg_line = human
+            .lines()
+            .find(|l| l.contains("SHAD-LEG-UNV"))
+            .expect("SHAD-LEG-UNV line");
+        assert!(leg_line.contains("single-hit"), "legacy unverified row must not be corroborated: {leg_line}");
+        assert!(leg_line.contains("source=unverified"), "{leg_line}");
+
+        // 2. `--stage-shadow SHAD-UNP-V1 SHAD-LEG-UNV`: despite 256 promoted rows, `SHAD-UNP-V1`
+        //    still discovers `SHAD-UNP-V2` as `shadow_variant` (`corroborated=true`), while
+        //    `SHAD-LEG-UNV` records `corroborated=false` in its HITL reason!
+        let det = DeterministicEmbedder::default();
+        let stage_rep = execute_consolidate_for_workspace_with_embedder(
+            &ws,
+            &db_path,
+            &det,
+            DEFAULT_CONSOLIDATE_SIM_THRESHOLD,
+            false,
+            &["SHAD-UNP-V1".to_string(), "SHAD-LEG-UNV".to_string()],
+            now_iso,
+        )
+        .expect("stage shadow with 256 promoted rows");
+        assert_eq!(stage_rep.staged_mutation_ids.len(), 2);
+        // Only the unstaged `SHAD-UNP-V2` remains in post-stage `candidates`.
+        assert_eq!(stage_rep.candidates.len(), 1);
+        assert_eq!(stage_rep.candidates[0].primary_uid, "SHAD-UNP-V2");
+        {
+            let pool = SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            let m0 = get_hitl_mutation_row(&conn, &stage_rep.staged_mutation_ids[0])
+                .unwrap()
+                .unwrap();
+            assert!(m0.reason.contains("hits=2 corroborated=true"), "{}", m0.reason);
+            assert!(
+                m0.related_candidates_json
+                    .as_deref()
+                    .is_some_and(|j| j.contains("SHADOW-VARIANT:SHAD-UNP-V2:")),
+                "256 promoted rows must not drop variant evidence: {:?}",
+                m0.related_candidates_json
+            );
+            let m1 = get_hitl_mutation_row(&conn, &stage_rep.staged_mutation_ids[1])
+                .unwrap()
+                .unwrap();
+            assert!(
+                m1.reason.contains("hits=2 corroborated=false"),
+                "legacy unverified row must record corroborated=false: {}",
+                m1.reason
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

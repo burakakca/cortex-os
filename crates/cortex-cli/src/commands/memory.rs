@@ -1116,6 +1116,17 @@ mod m14_tests {
             mk(Some(cortex_core::db::ShadowUpsertOutcome::Inserted {
                 candidate_id: "SHAD-OK".to_string(),
             })),
+            mk(Some(cortex_core::db::ShadowUpsertOutcome::Corroborated {
+                candidate_id: "SHAD-CORR".to_string(),
+                hit_count: 2,
+                cosine: 1.0,
+                already_promoted_mutation_id: None,
+            })),
+            mk(Some(cortex_core::db::ShadowUpsertOutcome::CorroboratedVariant {
+                primary_candidate_id: "SHAD-CORR".to_string(),
+                variant_candidate_id: "SHAD-VAR".to_string(),
+                cosine: 0.96,
+            })),
             cortex_core::UGateIngestOutcome {
                 sentence: "Escalated conflict accepted.".to_string(),
                 decision: cortex_core::UGateV2Decision::EscalateConflict {
@@ -1207,7 +1218,7 @@ mod m14_tests {
                 shadow_q8_decode_skips: 0,
             },
         ];
-        assert_eq!(count_accepted_ugate_outcomes(&outcomes), 2);
+        assert_eq!(count_accepted_ugate_outcomes(&outcomes), 4);
     }
 
     #[test]

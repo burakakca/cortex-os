@@ -14,9 +14,16 @@ use super::schema::{
     load_corroboration_precision_benchmark,
 };
 use super::seed_memory_graph;
+use cortex_core::db::shadow_ops::{
+    ShadowPromotionRequest, ShadowPromotionResult, StagedShadowEvidenceInput,
+    build_staged_shadow_evidence_json, compute_shadow_corroboration_map,
+    get_shadow_candidate_by_namespace_and_id, list_unpromoted_shadow_candidates,
+    stage_shadow_promotion,
+};
 use cortex_core::db::{
     ShadowUpsertOutcome, get_hitl_mutation_row, get_node_by_namespace_and_uid,
 };
+use cortex_core::schema_v5::SHADOW_MAX_ROWS_PER_NAMESPACE;
 use cortex_core::ugate::sanitize_ugate_display_text;
 use cortex_core::{CortexEngine, DecisionHead, Embedder, IngestOrigin, normalize_unicode_lower};
 use std::collections::BTreeMap;
@@ -212,6 +219,184 @@ pub(crate) fn build_offline_smoke_precision_report(
     }
 }
 
+/// Verify zero-loss preservation of `second_text` for a negative corroboration pair across BOTH
+/// Tier-2 `shadow_rule_candidates` storage and explicit `--stage-shadow` evidence assembly
+/// (`ADR-20261219-DF5688` §1 & §4, `ADR-20261227-E037AA`). Returns `(matched_shadow, corroborated_now,
+/// evidence_preserved)`.
+fn verify_negative_shadow_evidence(
+    eng: &CortexEngine,
+    ns: &str,
+    outcome: Option<&ShadowUpsertOutcome>,
+    second_text: &str,
+    model_id: &str,
+    now_iso: &str,
+) -> Result<(bool, bool, bool), String> {
+    let needle_norm = normalize_unicode_lower(sanitize_ugate_display_text(second_text).trim());
+    match outcome {
+        Some(ShadowUpsertOutcome::CorroboratedVariant {
+            primary_candidate_id,
+            variant_candidate_id,
+            ..
+        }) => {
+            let conn = eng
+                .cortex_pool()
+                .acquire()
+                .map_err(|e| format!("acquire precision conn: {e}"))?;
+            let primary = get_shadow_candidate_by_namespace_and_id(&conn, ns, primary_candidate_id)
+                .map_err(|e| format!("lookup primary shadow {primary_candidate_id}: {e}"))?;
+            let variant = get_shadow_candidate_by_namespace_and_id(&conn, ns, variant_candidate_id)
+                .map_err(|e| format!("lookup variant shadow {variant_candidate_id}: {e}"))?;
+            let (Some(primary_row), Some(variant_row)) = (primary, variant) else {
+                return Ok((true, true, false));
+            };
+            let tier2_ok = primary_row.hit_count == 1
+                && normalize_unicode_lower(sanitize_ugate_display_text(&variant_row.text).trim())
+                    == needle_norm;
+            if !tier2_ok {
+                return Ok((true, true, false));
+            }
+            let unpromoted = list_unpromoted_shadow_candidates(
+                &conn,
+                ns,
+                now_iso,
+                SHADOW_MAX_ROWS_PER_NAMESPACE,
+            )
+            .map_err(|e| format!("list unpromoted shadow: {e}"))?;
+            let corrob_map = compute_shadow_corroboration_map(&unpromoted);
+            let siblings = corrob_map
+                .get(&primary_row.candidate_id)
+                .map(|s| s.variant_siblings.as_slice())
+                .unwrap_or(&[]);
+            let rel_json = build_staged_shadow_evidence_json(
+                &conn,
+                &StagedShadowEvidenceInput {
+                    namespace: ns,
+                    target: &primary_row,
+                    variant_siblings: siblings,
+                    prior_lifecycle: None,
+                    adr_unit_conflicts: &[],
+                    related_verified: &[],
+                    canon_now: now_iso,
+                },
+            )
+            .map_err(|e| format!("build staged shadow evidence: {e}"))?;
+            let mid_opt = match stage_shadow_promotion(
+                &conn,
+                &ShadowPromotionRequest {
+                    namespace: ns,
+                    dedup_hash: &primary_row.dedup_hash,
+                    text: &primary_row.text,
+                    model_id,
+                    actor: "cortex_consolidate_shadow",
+                    reason: "precision eval explicit stage check",
+                    related_candidates_json: rel_json.as_deref(),
+                    now_iso,
+                },
+            )
+            .map_err(|e| format!("stage shadow promotion: {e}"))?
+            {
+                ShadowPromotionResult::Created { mutation_id, .. }
+                | ShadowPromotionResult::ExistingPending { mutation_id, .. } => Some(mutation_id),
+                _ => None,
+            };
+            drop(conn);
+            let staged_ok =
+                is_second_text_in_mutation_evidence(eng, ns, mid_opt.as_deref(), second_text)?;
+            Ok((true, true, staged_ok))
+        }
+        Some(ShadowUpsertOutcome::Corroborated {
+            candidate_id,
+            hit_count,
+            ..
+        }) => {
+            let conn = eng
+                .cortex_pool()
+                .acquire()
+                .map_err(|e| format!("acquire precision conn: {e}"))?;
+            let preserved = get_shadow_candidate_by_namespace_and_id(&conn, ns, candidate_id)
+                .map_err(|e| format!("lookup corroborated shadow {candidate_id}: {e}"))?
+                .is_some_and(|row| {
+                    normalize_unicode_lower(sanitize_ugate_display_text(&row.text).trim())
+                        == needle_norm
+                });
+            Ok((true, *hit_count >= 2, preserved))
+        }
+        _ => Ok((false, false, true)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_precision_scenario_pair(
+    embedder: &Arc<dyn Embedder>,
+    head_override: Option<&DecisionHead>,
+    bench_blake3: &str,
+    ns: &str,
+    scenario_id: &str,
+    memory_graph: &[super::schema::MemoryRuleSeed],
+    first_session_id: &str,
+    first_text: &str,
+    second_session_id: &str,
+    second_text: &str,
+) -> Result<(CortexEngine, cortex_core::UGateIngestOutcome), String> {
+    let eng = CortexEngine::open_in_memory_with_embedder(Arc::clone(embedder))
+        .map_err(|e| format!("open precision engine {scenario_id}: {e}"))?;
+    if let Some(head) = head_override {
+        eng.set_decision_head(head.clone());
+    }
+    if !memory_graph.is_empty() {
+        seed_memory_graph(&eng, ns, memory_graph, "2026-11-27T11:00:00Z", bench_blake3)?;
+    }
+    let t1 = eng
+        .ingest_ugate_sentence(
+            ns,
+            first_text,
+            first_session_id,
+            IngestOrigin::Eval,
+            None,
+            "2026-11-27T12:00:00Z",
+        )
+        .map_err(|e| format!("precision t1 {scenario_id}: {e}"))?;
+    if matches!(t1.decision, cortex_core::UGateV2Decision::ShadowStage { .. })
+        && (t1.hitl_mutation_id.is_some() || t1.staged_node_uid.is_some())
+    {
+        return Err(format!(
+            "precision t1 {scenario_id} violated buffer-only ShadowStage invariant: {t1:?}"
+        ));
+    }
+    let t2 = eng
+        .ingest_ugate_sentence(
+            ns,
+            second_text,
+            second_session_id,
+            IngestOrigin::Eval,
+            None,
+            "2026-11-27T12:10:00Z",
+        )
+        .map_err(|e| format!("precision t2 {scenario_id}: {e}"))?;
+    if matches!(t2.decision, cortex_core::UGateV2Decision::ShadowStage { .. })
+        && (t2.hitl_mutation_id.is_some() || t2.staged_node_uid.is_some())
+    {
+        return Err(format!(
+            "precision t2 {scenario_id} violated buffer-only ShadowStage invariant: {t2:?}"
+        ));
+    }
+    if memory_graph.is_empty() {
+        let conn = eng
+            .cortex_pool()
+            .acquire()
+            .map_err(|e| format!("acquire precision conn {scenario_id}: {e}"))?;
+        if !cortex_core::db::list_pending_hitl_mutations(&conn, 10)
+            .map_err(|e| format!("list pending hitl {scenario_id}: {e}"))?
+            .is_empty()
+        {
+            return Err(format!(
+                "precision {scenario_id} wrote unexpected Tier-1 pending_hitl_mutations"
+            ));
+        }
+    }
+    Ok((eng, t2))
+}
+
 /// Evaluate all positive and negative corroboration precision scenarios against `embedder`
 /// (`report_only: false`; enforce thresholds with [`check_corroboration_precision_gates`]).
 pub fn evaluate_corroboration_precision_suite(
@@ -222,36 +407,26 @@ pub fn evaluate_corroboration_precision_suite(
 ) -> Result<CorroborationPrecisionReport, String> {
     let mut positive_promoted = 0usize;
     for p in &suite.positive_scenarios {
-        let eng = CortexEngine::open_in_memory_with_embedder(Arc::clone(&embedder))
-            .map_err(|e| format!("open precision pos engine {}: {e}", p.id))?;
-        if let Some(ref head) = head_override {
-            eng.set_decision_head(head.clone());
-        }
         let ns = format!("ws:prec:pos:{}", p.id);
-        if !p.memory_graph.is_empty() {
-            seed_memory_graph(&eng, &ns, &p.memory_graph, "2026-11-27T11:00:00Z", bench_blake3)?;
-        }
-        let _t1 = eng
-            .ingest_ugate_sentence(
-                &ns,
-                &p.first_text,
-                &p.first_session_id,
-                IngestOrigin::Eval,
-                None,
-                "2026-11-27T12:00:00Z",
+        let (_eng, t2) = run_precision_scenario_pair(
+            &embedder,
+            head_override.as_ref(),
+            bench_blake3,
+            &ns,
+            &p.id,
+            &p.memory_graph,
+            &p.first_session_id,
+            &p.first_text,
+            &p.second_session_id,
+            &p.second_text,
+        )?;
+        if matches!(
+            t2.shadow_outcome,
+            Some(
+                ShadowUpsertOutcome::CorroboratedVariant { .. }
+                    | ShadowUpsertOutcome::Corroborated { hit_count: 2.., .. }
             )
-            .map_err(|e| format!("precision pos t1 {}: {e}", p.id))?;
-        let t2 = eng
-            .ingest_ugate_sentence(
-                &ns,
-                &p.second_text,
-                &p.second_session_id,
-                IngestOrigin::Eval,
-                None,
-                "2026-11-27T12:10:00Z",
-            )
-            .map_err(|e| format!("precision pos t2 {}: {e}", p.id))?;
-        if matches!(t2.shadow_outcome, Some(ShadowUpsertOutcome::PromotedToHitl { .. })) {
+        ) {
             positive_promoted += 1;
         }
     }
@@ -265,56 +440,33 @@ pub fn evaluate_corroboration_precision_suite(
     let mut unit_corroborated = 0usize;
 
     for n in &suite.negative_scenarios {
-        let eng = CortexEngine::open_in_memory_with_embedder(Arc::clone(&embedder))
-            .map_err(|e| format!("open precision neg engine {}: {e}", n.id))?;
-        if let Some(ref head) = head_override {
-            eng.set_decision_head(head.clone());
-        }
         let ns = format!("ws:prec:neg:{}", n.id);
-        if !n.memory_graph.is_empty() {
-            seed_memory_graph(&eng, &ns, &n.memory_graph, "2026-11-27T11:00:00Z", bench_blake3)?;
-        }
-        let _t1 = eng
-            .ingest_ugate_sentence(
-                &ns,
-                &n.first_text,
-                &n.first_session_id,
-                IngestOrigin::Eval,
-                None,
-                "2026-11-27T12:00:00Z",
-            )
-            .map_err(|e| format!("precision neg t1 {}: {e}", n.id))?;
-        let t2 = eng
-            .ingest_ugate_sentence(
-                &ns,
-                &n.second_text,
-                &n.second_session_id,
-                IngestOrigin::Eval,
-                None,
-                "2026-11-27T12:10:00Z",
-            )
-            .map_err(|e| format!("precision neg t2 {}: {e}", n.id))?;
+        let (eng, t2) = run_precision_scenario_pair(
+            &embedder,
+            head_override.as_ref(),
+            bench_blake3,
+            &ns,
+            &n.id,
+            &n.memory_graph,
+            &n.first_session_id,
+            &n.first_text,
+            &n.second_session_id,
+            &n.second_text,
+        )?;
 
-        let (matched_shadow, promoted_now, evidence_mid) = match t2.shadow_outcome {
-            Some(ShadowUpsertOutcome::PromotedToHitl { ref mutation_id, .. }) => {
-                (true, true, Some(mutation_id.as_str()))
-            }
-            Some(ShadowUpsertOutcome::Corroborated {
-                ref already_promoted_mutation_id,
-                ..
-            }) => (true, false, already_promoted_mutation_id.as_deref()),
-            _ => (false, false, None),
-        };
-
-        if matched_shadow {
-            let has_evidence =
-                is_second_text_in_mutation_evidence(&eng, &ns, evidence_mid, &n.second_text)?;
-            if !has_evidence {
-                silent_false_count += 1;
-                *silent_by_kind
-                    .entry(n.kind.as_str().to_string())
-                    .or_insert(0) += 1;
-            }
+        let (matched_shadow, promoted_now, has_evidence) = verify_negative_shadow_evidence(
+            &eng,
+            &ns,
+            t2.shadow_outcome.as_ref(),
+            &n.second_text,
+            embedder.model_id(),
+            "2026-11-27T12:15:00Z",
+        )?;
+        if matched_shadow && !has_evidence {
+            silent_false_count += 1;
+            *silent_by_kind
+                .entry(n.kind.as_str().to_string())
+                .or_insert(0) += 1;
         }
 
         if n.kind == NegativeCorroborationKind::TopicNeighbour {

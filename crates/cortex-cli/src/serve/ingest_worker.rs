@@ -67,7 +67,7 @@ pub(crate) fn is_ugate_outcome_accepted(oc: &UGateIngestOutcome) -> bool {
                 Some(
                     ShadowUpsertOutcome::Inserted { .. }
                         | ShadowUpsertOutcome::Corroborated { .. }
-                        | ShadowUpsertOutcome::PromotedToHitl { .. }
+                        | ShadowUpsertOutcome::CorroboratedVariant { .. }
                 ),
             ) | (UGateV2Decision::EscalateConflict { .. }, None)
         )
@@ -1313,12 +1313,13 @@ mod tests {
     #[test]
     fn ingest_worker_abort_during_cooldown_scan_fails_closed_without_advancing_watermark() {
         use cortex_core::db::{
-            ShadowPromotionRequest, ShadowPromotionResult, get_transcript_watermark_with_path,
-            list_pending_hitl_mutations, reject_hitl_mutation_in_namespace,
-            stage_shadow_promotion, upsert_or_corroborate_shadow_candidate, ShadowUpsertInput,
+            ApprovalAttestation, ShadowPromotionRequest, ShadowPromotionResult,
+            get_transcript_watermark_with_path, list_pending_hitl_mutations,
+            reject_hitl_mutation_in_namespace, stage_shadow_promotion,
         };
         use cortex_core::tensor::{E5_HIDDEN_SIZE, Embedder, MODEL_ID_CANDLE_F16};
         use cortex_core::ugate::DecisionHead;
+        use cortex_core::{HumanDecideRequest, NodeType, Reversibility, Sensitivity};
 
         struct AbortTriggeringNeuralEmbedder {
             abort: Arc<AtomicBool>,
@@ -1362,7 +1363,7 @@ mod tests {
             ".gemini/antigravity/brain/conv-abort-1/.system_generated/logs/transcript.jsonl",
         );
         std::fs::create_dir_all(agy_log.parent().unwrap()).unwrap();
-        let rule_text = "Always validate webhook signatures before decoding JSON payloads.";
+        let rule_text = "Never validate webhook signatures before decoding JSON payloads.";
         std::fs::write(
             &agy_log,
             format!("{{\"role\":\"user\",\"content\":\"{rule_text}\"}}\n"),
@@ -1374,7 +1375,7 @@ mod tests {
             abort: Arc::clone(&abort),
         });
         let engine = CortexEngine::open_in_memory_with_embedder(emb).unwrap();
-        // Configure an always-StandingRule linear head so the utterance enters ShadowStage.
+        // Configure an always-StandingRule linear head so the utterance enters EscalateConflict.
         let mut w = [[0.0f32; E5_HIDDEN_SIZE]; 4];
         w[0][0] = 6.0;
         engine.set_decision_head(DecisionHead::from_linear(
@@ -1385,32 +1386,30 @@ mod tests {
             0.1,
         ));
         let ns = "ws:abort-cooldown";
-        let dedup_hex = cortex_core::ugate::exact_dedup_hash(ns, rule_text);
-        let mut qvec = vec![0.0f32; E5_HIDDEN_SIZE];
-        qvec[0] = 1.0;
 
-        {
-            let conn = engine.cortex_pool().acquire().unwrap();
-            // Seed first verified session row so the incoming transcript turn is promotion-eligible.
-            upsert_or_corroborate_shadow_candidate(
-                &conn,
-                &ShadowUpsertInput {
+        // Seed a live verified rule so the conflicting incoming turn triggers `EscalateConflict`
+        // and enters the out-of-lock 64-recent rejected-node cooldown scan (`ADR-20261225-461687`).
+        engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("RULE-ABORT-WEBHOOK"),
+                    node_type: NodeType::Rule,
+                    title: "Webhook Signature Verification",
+                    body: "Always validate webhook signatures before decoding JSON payloads.",
+                    reversibility: Reversibility::TwoWayDoor,
+                    sensitivity: Some(Sensitivity::LocalOnly),
                     namespace: ns,
-                    dedup_hash: &dedup_hex,
-                    text: rule_text,
-                    decision_score: 0.95,
-                    embedding_f32: &qvec,
-                    session_id: "vt:aaaaaaaaaaaaaaaaaaaaaaaa",
-                    is_subagent: false,
-                    origin_trace_id: None,
-                    model_id: MODEL_ID_CANDLE_F16,
-                    now_iso: "2026-11-20T00:00:00Z",
-                    source: None,
-                    related_verified: &[],
-                    constitutional_conflict_uid: None,
+                    now_iso: "2026-11-18T00:00:00Z",
+                    review_horizon_days: 180,
+                },
+                &ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "abort-test".to_string(),
                 },
             )
             .unwrap();
+
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
             // Seed 2 recent rejected nodes so the first triggers abort and the second is checked by guard.
             for (h, body) in [
                 ("rej-1", "Rejected prior rule body one."),

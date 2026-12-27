@@ -216,7 +216,8 @@ fn format_shadow_buffer_rows(
         .iter()
         .map(|c| {
             let hits = c.shadow_hits.unwrap_or(1);
-            let status = if hits >= 2 { "corroborated" } else { "single-hit" };
+            let is_corroborated = hits >= 2 && c.shadow_verified != Some(false);
+            let status = if is_corroborated { "corroborated" } else { "single-hit" };
             let source = match c.shadow_verified {
                 Some(true) => "source=verified",
                 Some(false) => "source=unverified",
@@ -321,7 +322,7 @@ pub(crate) fn format_consolidate_human_report_with_mode(
         let (corroborated, single_hit): (Vec<&ConsolidateCandidate>, Vec<&ConsolidateCandidate>) =
             shadow
                 .into_iter()
-                .partition(|c| c.shadow_hits.unwrap_or(1) >= 2);
+                .partition(|c| c.shadow_hits.unwrap_or(1) >= 2 && c.shadow_verified != Some(false));
         let _ = writeln!(
             out,
             "Tier-2 shadow buffer ({} unpromoted; {} multi-hit, {} single-hit):",
@@ -403,7 +404,8 @@ pub(crate) fn format_consolidate_human_report_with_mode(
 }
 
 /// Format one full untruncated shadow candidate view for human terminal inspection, passing every
-/// untrusted field through [`escape_for_terminal_review`].
+/// untrusted field (including all corroborating `variant_siblings`) through
+/// [`escape_for_terminal_review`] before computing the escaped hidden-character warning total.
 pub(crate) fn format_shadow_candidate_detail(view: &ShadowCandidateView) -> String {
     let (id_esc, c0) = escape_for_terminal_review(&view.candidate_id);
     let (prov_esc, c1) = escape_for_terminal_review(&view.provenance);
@@ -415,7 +417,17 @@ pub(crate) fn format_shadow_candidate_detail(view: &ShadowCandidateView) -> Stri
         Some(mid) => escape_for_terminal_review(mid),
         None => ("none".to_string(), 0),
     };
-    let hidden_total = c0 + c1 + c2 + c3 + c4 + c5 + c6;
+    let mut hidden_total = c0 + c1 + c2 + c3 + c4 + c5 + c6;
+    let escaped_variants: Vec<(String, f64, String)> = view
+        .variant_siblings
+        .iter()
+        .map(|sib| {
+            let (sib_id, cs0) = escape_for_terminal_review(&sib.candidate_id);
+            let (sib_text, cs1) = escape_for_terminal_review(&sib.text);
+            hidden_total += cs0 + cs1;
+            (sib_id, sib.cosine, sib_text)
+        })
+        .collect();
 
     let mut out = String::new();
     let _ = writeln!(out, "Shadow candidate: {id_esc}");
@@ -424,9 +436,13 @@ pub(crate) fn format_shadow_candidate_detail(view: &ShadowCandidateView) -> Stri
         "  status:     {} (promoted={prom_esc})",
         if view.expired { "expired" } else { "active" }
     );
+    let eff_part = match view.effective_hits {
+        Some(eff) if eff > view.hits => format!(" (effective={eff})"),
+        _ => String::new(),
+    };
     let _ = writeln!(
         out,
-        "  hits:       {} | score: {:.4} | provenance: {prov_esc}",
+        "  hits:       {}{eff_part} | score: {:.4} | provenance: {prov_esc}",
         view.hits, view.decision_score
     );
     let _ = writeln!(
@@ -440,6 +456,12 @@ pub(crate) fn format_shadow_candidate_detail(view: &ShadowCandidateView) -> Stri
         );
     }
     let _ = writeln!(out, "  text:       {text_esc}");
+    if !escaped_variants.is_empty() {
+        let _ = writeln!(out, "  variants ({}):", escaped_variants.len());
+        for (sib_id, cos, sib_text) in escaped_variants {
+            let _ = writeln!(out, "    - {sib_id} (cos={cos:.3}): {sib_text}");
+        }
+    }
     out
 }
 

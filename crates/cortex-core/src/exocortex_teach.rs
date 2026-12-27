@@ -23,7 +23,9 @@ use crate::rcu::{IndexedNode, NodeTypeFilter, RcuIndex};
 pub(crate) use crate::adr_health::unit_scan::{
     scan_active_adr_unit_conflicts, scan_active_adr_unit_conflicts_for_texts,
 };
-pub use crate::adr_health::unit_scan::scan_active_adr_unit_conflicts_in_sqlite;
+pub use crate::adr_health::unit_scan::{
+    scan_active_adr_unit_conflicts_for_texts_in_sqlite, scan_active_adr_unit_conflicts_in_sqlite,
+};
 use crate::retrieval::{generate_csprng_nonce_hex, normalize_retrieval_egress};
 use crate::schema::{
     EpistemicStatus, HitlAction, NewNode, NodeRecord, NodeType, Reversibility, Sensitivity,

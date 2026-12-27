@@ -341,7 +341,7 @@ fn ac_02_2_e5_normalization_units_ugate_v2_routing_shadow_and_zero_outbox() {
     let outbox_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM outbox_queue", [], |r| r.get(0)).unwrap();
     assert_eq!(outbox_cnt, 0, "ADR-0009 §4: zero outbox_queue dual-writes");
 
-    // Novel rule -> Tier-2 ShadowStage, corroborated across 2 sessions -> PromotedToHitl!
+    // Novel rule -> Tier-2 ShadowStage, corroborated across 2 sessions -> stays buffer-only (`0` passive Tier-1 HITL).
     let s1 = engine
         .ingest_ugate_sentence(
             "ws-ugate",
@@ -353,6 +353,7 @@ fn ac_02_2_e5_normalization_units_ugate_v2_routing_shadow_and_zero_outbox() {
         )
         .expect("shadow s1");
     assert!(matches!(s1.shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. })));
+    assert!(s1.hitl_mutation_id.is_none());
     let s2 = engine
         .ingest_ugate_sentence(
             "ws-ugate",
@@ -363,7 +364,16 @@ fn ac_02_2_e5_normalization_units_ugate_v2_routing_shadow_and_zero_outbox() {
             "2026-11-15T12:04:00Z",
         )
         .expect("shadow s2");
-    assert!(matches!(s2.shadow_outcome, Some(ShadowUpsertOutcome::PromotedToHitl { hit_count: 2, .. })));
+    assert!(matches!(
+        s2.shadow_outcome,
+        Some(ShadowUpsertOutcome::Corroborated {
+            hit_count: 2,
+            already_promoted_mutation_id: None,
+            ..
+        })
+    ));
+    assert!(s2.hitl_mutation_id.is_none());
+    assert!(s2.staged_node_uid.is_none());
 }
 
 #[test]

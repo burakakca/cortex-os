@@ -483,7 +483,7 @@ fn adr0009_legacy_promote_provisional_helper_and_shadow_promotion_wire_through_p
         },
     )
     .expect("shadow 1");
-    let promoted_shadow = upsert_or_corroborate_shadow_candidate(
+    let corroborated_shadow = upsert_or_corroborate_shadow_candidate(
         &conn,
         &ShadowUpsertInput {
             namespace: ns,
@@ -502,13 +502,38 @@ fn adr0009_legacy_promote_provisional_helper_and_shadow_promotion_wire_through_p
         },
     )
     .expect("shadow 2");
-    let (new_uid, mutation_id) = match promoted_shadow {
-        ShadowUpsertOutcome::PromotedToHitl {
+    assert!(
+        matches!(
+            corroborated_shadow,
+            ShadowUpsertOutcome::Corroborated {
+                hit_count: 2,
+                already_promoted_mutation_id: None,
+                ..
+            }
+        ),
+        "expected buffer-only Corroborated, got {corroborated_shadow:?}"
+    );
+    let (new_uid, mutation_id) = match cortex_core::db::stage_shadow_promotion(
+        &conn,
+        &cortex_core::db::ShadowPromotionRequest {
+            namespace: ns,
+            dedup_hash: "shadow-h1",
+            text: "New corroborated rule superseding OLD-RULE-1.",
+            model_id: "m1",
+            actor: "cortex_consolidate_shadow",
+            reason: "explicit operator stage-shadow",
+            related_candidates_json: None,
+            now_iso: "2026-11-03T01:00:00Z",
+        },
+    )
+    .expect("explicit stage_shadow_promotion")
+    {
+        cortex_core::db::ShadowPromotionResult::Created {
             node_uid,
             mutation_id,
             ..
         } => (node_uid, mutation_id),
-        other => panic!("expected PromotedToHitl, got {other:?}"),
+        other => panic!("expected Created, got {other:?}"),
     };
 
     // Approve via `promote_teach_rule_atomic` with `supersedes_override: Some("OLD-RULE-1")`.

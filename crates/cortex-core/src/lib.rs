@@ -1625,7 +1625,8 @@ mod h19_engine_tests {
         assert_eq!(sub_attempt.shadow_outcome, Some(ShadowUpsertOutcome::SubagentQuarantined));
         assert!(sub_attempt.hitl_mutation_id.is_none());
 
-        // Distinct primary session (`sess-2`) corroborates `hit_count: 1 -> 2` -> atomic Tier-1 HITL promotion!
+        // Distinct primary session (`sess-2`) corroborates `hit_count: 1 -> 2` inside Tier-2 buffer
+        // with zero passive Tier-1 writes (`ADR-20261227-E037AA`).
         let novel_s2 = engine
             .ingest_ugate_sentence(
                 ns,
@@ -1635,10 +1636,17 @@ mod h19_engine_tests {
                 None,
                 "2026-11-26T19:00:04Z",
             )
-            .expect("shadow promote s2");
-        assert!(matches!(novel_s2.shadow_outcome, Some(ShadowUpsertOutcome::PromotedToHitl { hit_count: 2, .. })));
-        let promoted_uid = novel_s2.staged_node_uid.expect("promoted provisional uid");
-        let promoted_mid = novel_s2.hitl_mutation_id.expect("promoted mutation id");
+            .expect("shadow corroborate s2");
+        assert!(matches!(
+            novel_s2.shadow_outcome,
+            Some(ShadowUpsertOutcome::Corroborated {
+                hit_count: 2,
+                already_promoted_mutation_id: None,
+                ..
+            })
+        ));
+        assert!(novel_s2.staged_node_uid.is_none());
+        assert!(novel_s2.hitl_mutation_id.is_none());
 
         // 3. Seed a verified Redis rule, then test near-verbatim DropDuplicate vs EscalateConflict!
         let seeded = engine
@@ -1723,10 +1731,16 @@ mod h19_engine_tests {
         ));
 
         let conn = engine.cortex_pool().acquire().unwrap();
-        let prom_rec = db::get_node_by_namespace_and_uid(&conn, ns, &promoted_uid).unwrap().expect("shadow node");
-        assert_eq!(prom_rec.epistemic_status, EpistemicStatus::Provisional);
-        assert_eq!(prom_rec.sensitivity, Sensitivity::LocalOnly);
-        assert_eq!(db::get_hitl_mutation_row(&conn, &promoted_mid).unwrap().unwrap().status, "PENDING");
+        let active_shadow = db::list_unpromoted_shadow_candidates(
+            &conn,
+            ns,
+            "2026-11-26T19:03:00Z",
+            16,
+        )
+        .unwrap();
+        assert_eq!(active_shadow.len(), 1);
+        assert_eq!(active_shadow[0].hit_count, 2);
+        assert!(active_shadow[0].promoted_mutation_id.is_none());
 
         let conf_rec = db::get_node_by_namespace_and_uid(&conn, ns, &conf_uid).unwrap().expect("conflict node");
         assert_eq!(conf_rec.epistemic_status, EpistemicStatus::Provisional);
