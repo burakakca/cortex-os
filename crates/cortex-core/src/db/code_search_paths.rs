@@ -499,15 +499,10 @@ pub(crate) type PostEmbedScipLookupResult = (
 /// Execute post-embed SCIP symbol search, acquiring a pooled connection only for the SQLite
 /// query and returning the live post-embed cache stamp so `QueryLruCache` stays exact even if
 /// concurrent SCIP writes occurred while query embedding ran.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_post_embed_scip_lookup(
     preacquired: Option<&crate::db::PooledConnection>,
     code_pool_opt: Option<&crate::db::SqlitePool>,
-    namespace: &str,
-    effective_egress: &str,
-    query: &str,
-    active_paths: &[String],
-    limit: usize,
+    opts: super::code_search::CodeSearchQueryOpts<'_>,
     deadline_opt: Option<std::time::Instant>,
 ) -> rusqlite::Result<PostEmbedScipLookupResult> {
     use super::code_search_store::{
@@ -522,8 +517,8 @@ pub(crate) fn run_post_embed_scip_lookup(
     }
     if let Some(conn) = preacquired {
         let (hits, cause, complete, cache_state) =
-            super::code_search::search_code_symbols_for_paths_pooled_budgeted_detailed(
-                conn, namespace, effective_egress, query, active_paths, limit, deadline_opt,
+            super::code_search::search_code_symbols_for_paths_pooled_budgeted_with_opts(
+                conn, opts, deadline_opt,
             )?;
         Ok((hits, cause, complete, None, cache_state))
     } else if let Some(pool) = code_pool_opt {
@@ -548,7 +543,7 @@ pub(crate) fn run_post_embed_scip_lookup(
         };
         let post_stamp = {
             let _guard = crate::SqliteDeadlineGuard::install(&conn, deadline_opt);
-            match super::code_search_store::query_code_db_cache_stamp_for_pool(&conn, namespace) {
+            match super::code_search_store::query_code_db_cache_stamp_for_pool(&conn, opts.namespace) {
                 Ok(stamp) => stamp,
                 Err(err) if is_sqlite_interrupted(&err) => {
                     return Ok((Vec::new(), Some(CodeDbTimeoutCause::PostEmbedTimeout), false, None, None));
@@ -560,8 +555,8 @@ pub(crate) fn run_post_embed_scip_lookup(
             }
         };
         let (hits, cause, complete, cache_state) =
-            super::code_search::search_code_symbols_for_paths_pooled_budgeted_detailed(
-                &conn, namespace, effective_egress, query, active_paths, limit, deadline_opt,
+            super::code_search::search_code_symbols_for_paths_pooled_budgeted_with_opts(
+                &conn, opts, deadline_opt,
             )?;
         Ok((hits, cause, complete, Some(post_stamp), cache_state))
     } else {
@@ -658,7 +653,115 @@ pub(super) fn run_secondary_prose_fts(
     Ok(added)
 }
 
-pub(super) fn run_like_candidates(
+pub(super) fn run_reference_exact_lookup(
+    conn: &Connection,
+    lookup_tokens: &[String],
+    ctx: &super::code_search::CodeSearchCtx<'_>,
+    filter_mode: super::code_search::CandidateFilterMode,
+    collect_cap: usize,
+    collector: &mut CandidateCollector,
+) -> rusqlite::Result<()> {
+    if lookup_tokens.is_empty() || collector.len() >= collect_cap {
+        return Ok(());
+    }
+    let mut ref_lookup_stmt = conn.prepare_cached(
+        "SELECT file_path, symbol, kind, display_name, doc_summary
+         FROM scip_symbols
+         WHERE namespace = ?1
+           AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
+           AND kind = 'Reference'
+           AND lower(display_name) = ?3
+           AND symbol NOT LIKE 'local %'
+           AND symbol NOT LIKE '%/impl#[%]'
+           AND symbol NOT LIKE '% impl#[%]'
+           AND symbol NOT LIKE 'impl#[%]'
+           AND NOT (lower(display_name) = 'crate'
+             AND (symbol LIKE 'rust-analyzer %' OR symbol LIKE 'scip-rust %'))
+         ORDER BY rowid ASC
+         LIMIT ?4",
+    )?;
+    let cap_left = collect_cap.saturating_sub(collector.len()) as i64;
+    for tok in lookup_tokens.iter().take(6) {
+        if collector.len() >= collect_cap {
+            break;
+        }
+        let tok_lower = crate::util::lower_token(tok);
+        let rows: Vec<RawSymbolRow> = ref_lookup_stmt
+            .query_map(
+                params![ctx.namespace, ctx.effective_egress, &tok_lower, cap_left],
+                read_symbol_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        super::code_search::append_candidate_rows(
+            rows,
+            ctx,
+            super::code_search::CandidateAppendOpts {
+                group: TargetGroup::General,
+                max_add: collect_cap.saturating_sub(collector.len()),
+                filter_mode,
+                enforce_active_prose_guard: false,
+            },
+            collector,
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn run_like_fallback_if_eligible(
+    conn: &Connection,
+    fts_tokens: &[String],
+    ctx: &super::code_search::CodeSearchCtx<'_>,
+    collect_cap: usize,
+    collector: &mut CandidateCollector,
+) -> rusqlite::Result<()> {
+    let has_fts = ctx.path_stats.has_fts;
+    if collector.len() >= collect_cap
+        || ctx.spec.tokens.is_empty()
+        || (!ctx.spec.allow_prefix && has_fts)
+    {
+        return Ok(());
+    }
+    let like_tokens: Vec<String> = if has_fts {
+        fts_tokens
+            .iter()
+            .filter(|tok| tok.chars().count() >= 4 && ctx.spec.token_allows_prefix(tok))
+            .cloned()
+            .collect()
+    } else {
+        fts_tokens.to_vec()
+    };
+    let exceeds_small_cap = if like_tokens.is_empty() {
+        true
+    } else if has_fts {
+        ctx.path_stats.exceeds_small_cap
+    } else {
+        false
+    };
+    if exceeds_small_cap {
+        return Ok(());
+    }
+    let mut sym_primary_stmt = conn.prepare_cached(super::code_search_rank::SYM_PRIMARY_LIKE_SQL)?;
+    run_like_candidates(
+        &mut sym_primary_stmt,
+        &like_tokens,
+        ctx,
+        collect_cap.saturating_sub(collector.len()),
+        collector,
+    )?;
+    if collector.len() == 0 {
+        let mut sym_defs_stmt = conn.prepare_cached(super::code_search_rank::SYM_DEFS_LIKE_SQL)?;
+        run_like_candidates(
+            &mut sym_defs_stmt,
+            &like_tokens,
+            ctx,
+            collect_cap.saturating_sub(collector.len()),
+            collector,
+        )?;
+    }
+    Ok(())
+}
+
+fn run_like_candidates(
     stmt: &mut rusqlite::Statement<'_>,
     tokens: &[String],
     ctx: &super::code_search::CodeSearchCtx<'_>,
@@ -682,9 +785,12 @@ pub(super) fn run_like_candidates(
         added_total += super::code_search::append_candidate_rows(
             rows,
             ctx,
-            TargetGroup::General,
-            remaining,
-            true,
+            super::code_search::CandidateAppendOpts {
+                group: TargetGroup::General,
+                max_add: remaining,
+                filter_mode: super::code_search::CandidateFilterMode::Standard,
+                enforce_active_prose_guard: true,
+            },
             collector,
         );
     }

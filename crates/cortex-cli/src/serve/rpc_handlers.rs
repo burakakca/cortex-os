@@ -146,19 +146,27 @@ impl CortexCoreBackend {
             .then_some(preacquired_code_conn)
             .flatten();
         let decision_head = self.engine.decision_head();
-        let resp = cortex_core::retrieval::execute_hybrid_recall_with_path_scope_budgeted_and_head_cache_opt(
+        let workspace_head_sha = (!suppress_code_db)
+            .then_some(params.workspace_head_sha.as_deref())
+            .flatten();
+        let resp = cortex_core::retrieval::execute_hybrid_recall_with_options(
             self.engine.cortex_pool(),
-            code_pool_opt,
-            effective_preacquired,
-            code_db_budget,
             self.engine.rcu(),
             self.engine.embedder().as_ref(),
-            Some(decision_head.as_ref()),
             self.engine.cache(),
             &core_req,
-            &params.active_paths,
-            params.path_scope_mode,
-            allow_cache_insert,
+            &cortex_core::retrieval::RecallExecutionOptions {
+                code_pool: code_pool_opt,
+                preacquired_code_conn: effective_preacquired,
+                code_db_budget,
+                decision_head: Some(decision_head.as_ref()),
+                active_paths: &params.active_paths,
+                path_scope_mode: params.path_scope_mode,
+                include_revoked: true,
+                allow_cache_insert,
+                workspace_head_sha,
+                allow_multi_clause: true,
+            },
         )
         .map_err(|e| format!("cortex_core hybrid recall failed: {e}"))?;
         let snap = self.engine.rcu().load_snapshot();
@@ -265,105 +273,15 @@ impl CortexCoreBackend {
             && !resp.chatter_abstained
             && !params.query.trim().is_empty()
         {
-            let effective_body_tokens = params
-                .token_budget
-                .max(64)
-                .saturating_sub(cortex_core::HEX_NONCE_PAIR_TOKENS);
-            let has_tail = !code_symbols.is_empty() || !review_reminders.is_empty();
-            let active_budget_tokens = if has_tail {
-                let active_pct = crate::xml_envelope::effective_active_budget_pct(
-                    params.token_budget,
-                    Some(params.query.as_str()),
-                    &code_symbols,
-                );
-                (effective_body_tokens * active_pct) / 100
-            } else {
-                effective_body_tokens
-            };
-            let standing_cap_tokens = cortex_core::retrieval::MAX_STANDING_WORKFLOW_TOKENS
-                .min(active_budget_tokens / 3);
-            let standing_rules = {
-                let existing_uids: HashSet<&str> =
-                    active_nodes.iter().map(|n| n.uid.as_str()).collect();
-                cortex_core::retrieval::collect_standing_workflow_rules(
-                    &snap,
-                    &params.namespace,
-                    params.egress_mode,
-                    Some(effective_now.as_str()),
-                    &existing_uids,
-                    cortex_core::retrieval::MAX_STANDING_WORKFLOW_RULES,
-                    standing_cap_tokens,
-                )
-            };
-            if !standing_rules.is_empty() {
-                let estimate_item_tokens = |item: &RecallNodeItem| -> usize {
-                    cortex_core::retrieval::estimate_standing_rule_tokens(
-                        &item.uid,
-                        &item.title,
-                        &item.body,
-                    )
-                };
-                let standing_tokens: usize =
-                    standing_rules.iter().map(|r| r.estimated_tokens).sum();
-                let mut used_active: usize = active_nodes.iter().map(estimate_item_tokens).sum();
-                // Never displace Rank #1–#2 task ADRs; only trim Rank #3+ when needed so compact
-                // standing workflow rules fit cleanly inside the Step-1 envelope budget (`DF-314-45`).
-                while active_nodes.len() > 2
-                    && used_active.saturating_add(standing_tokens) > active_budget_tokens
-                {
-                    if let Some(popped) = active_nodes.pop() {
-                        used_active = used_active.saturating_sub(estimate_item_tokens(&popped));
-                    }
-                }
-                let task_adr_count = active_nodes.len();
-                for rule in standing_rules {
-                    let fits_directly =
-                        used_active.saturating_add(rule.estimated_tokens) <= active_budget_tokens;
-                    let shares_two_adr_budget =
-                        task_adr_count <= 2 && params.token_budget >= 256;
-                    if !fits_directly && !shares_two_adr_budget {
-                        continue;
-                    }
-                    used_active = used_active.saturating_add(rule.estimated_tokens);
-                    node_wal_seqs.insert(rule.uid.clone(), rule.wal_seq.max(1));
-                    if rule.review_due {
-                        review_reminders.push(ReviewReminderItem {
-                            uid: rule.uid.clone(),
-                            title: rule.title.clone(),
-                            review_horizon_days: rule.review_horizon_days,
-                        });
-                    }
-                    let valid_from = (!rule.valid_from.trim().is_empty()).then_some(rule.valid_from);
-                    let effective_egress =
-                        cortex_core::retrieval::normalize_retrieval_egress(params.egress_mode);
-                    let amended_by = snap.resolve_amended_by_for(
-                        &params.namespace,
-                        &rule.uid,
-                        effective_egress,
-                    );
-                    let conflicts_with = snap.resolve_conflicts_with_for(
-                        &params.namespace,
-                        &rule.uid,
-                        effective_egress,
-                    );
-                    active_nodes.push(RecallNodeItem {
-                        uid: rule.uid,
-                        node_type: rule.node_type.as_str().to_string(),
-                        title: rule.title,
-                        body: rule.body,
-                        epistemic_status: rule.epistemic_status.as_str().to_string(),
-                        reversibility: rule.reversibility.as_str().to_string(),
-                        sensitivity: rule.sensitivity.as_str().to_string(),
-                        omitted_clauses: 0,
-                        valid_from,
-                        review_due: rule.review_due,
-                        amended_by,
-                        conflicts_with,
-                        last_reviewed_at: rule.last_reviewed_at,
-                        contest_status: rule.contest_status,
-                    });
-                }
-            }
+            append_standing_workflow_rules_if_eligible(
+                params,
+                &snap,
+                &effective_now,
+                &code_symbols,
+                &mut active_nodes,
+                &mut review_reminders,
+                &mut node_wal_seqs,
+            );
         }
 
         Ok(BackendRecallOutput {
@@ -388,6 +306,100 @@ impl CortexCoreBackend {
             node_wal_seqs,
             node_clause_meta,
         })
+    }
+}
+
+fn append_standing_workflow_rules_if_eligible(
+    params: &BackendRecallParams,
+    snap: &cortex_core::ActiveSnapshot,
+    effective_now: &str,
+    code_symbols: &[CodeSymbolItem],
+    active_nodes: &mut Vec<RecallNodeItem>,
+    review_reminders: &mut Vec<ReviewReminderItem>,
+    node_wal_seqs: &mut HashMap<String, u64>,
+) {
+    let effective_body_tokens = params
+        .token_budget
+        .max(64)
+        .saturating_sub(cortex_core::HEX_NONCE_PAIR_TOKENS);
+    let has_tail = !code_symbols.is_empty() || !review_reminders.is_empty();
+    let active_budget_tokens = if has_tail {
+        let active_pct = crate::xml_envelope::effective_active_budget_pct(
+            params.token_budget,
+            Some(params.query.as_str()),
+            code_symbols,
+        );
+        (effective_body_tokens * active_pct) / 100
+    } else {
+        effective_body_tokens
+    };
+    let standing_cap_tokens =
+        cortex_core::retrieval::MAX_STANDING_WORKFLOW_TOKENS.min(active_budget_tokens / 3);
+    let standing_rules = {
+        let existing_uids: HashSet<&str> = active_nodes.iter().map(|n| n.uid.as_str()).collect();
+        cortex_core::retrieval::collect_standing_workflow_rules(
+            snap,
+            &params.namespace,
+            params.egress_mode,
+            Some(effective_now),
+            &existing_uids,
+            cortex_core::retrieval::MAX_STANDING_WORKFLOW_RULES,
+            standing_cap_tokens,
+        )
+    };
+    if standing_rules.is_empty() {
+        return;
+    }
+    let estimate_item_tokens = |item: &RecallNodeItem| -> usize {
+        cortex_core::retrieval::estimate_standing_rule_tokens(&item.uid, &item.title, &item.body)
+    };
+    let standing_tokens: usize = standing_rules.iter().map(|r| r.estimated_tokens).sum();
+    let mut used_active: usize = active_nodes.iter().map(estimate_item_tokens).sum();
+    while active_nodes.len() > 2
+        && used_active.saturating_add(standing_tokens) > active_budget_tokens
+    {
+        if let Some(popped) = active_nodes.pop() {
+            used_active = used_active.saturating_sub(estimate_item_tokens(&popped));
+        }
+    }
+    let task_adr_count = active_nodes.len();
+    let effective_egress = cortex_core::retrieval::normalize_retrieval_egress(params.egress_mode);
+    for rule in standing_rules {
+        let fits_directly =
+            used_active.saturating_add(rule.estimated_tokens) <= active_budget_tokens;
+        let shares_two_adr_budget = task_adr_count <= 2 && params.token_budget >= 256;
+        if !fits_directly && !shares_two_adr_budget {
+            continue;
+        }
+        used_active = used_active.saturating_add(rule.estimated_tokens);
+        node_wal_seqs.insert(rule.uid.clone(), rule.wal_seq.max(1));
+        if rule.review_due {
+            review_reminders.push(ReviewReminderItem {
+                uid: rule.uid.clone(),
+                title: rule.title.clone(),
+                review_horizon_days: rule.review_horizon_days,
+            });
+        }
+        let valid_from = (!rule.valid_from.trim().is_empty()).then_some(rule.valid_from);
+        let amended_by = snap.resolve_amended_by_for(&params.namespace, &rule.uid, effective_egress);
+        let conflicts_with =
+            snap.resolve_conflicts_with_for(&params.namespace, &rule.uid, effective_egress);
+        active_nodes.push(RecallNodeItem {
+            uid: rule.uid,
+            node_type: rule.node_type.as_str().to_string(),
+            title: rule.title,
+            body: rule.body,
+            epistemic_status: rule.epistemic_status.as_str().to_string(),
+            reversibility: rule.reversibility.as_str().to_string(),
+            sensitivity: rule.sensitivity.as_str().to_string(),
+            omitted_clauses: 0,
+            valid_from,
+            review_due: rule.review_due,
+            amended_by,
+            conflicts_with,
+            last_reviewed_at: rule.last_reviewed_at,
+            contest_status: rule.contest_status,
+        });
     }
 }
 
@@ -547,6 +559,58 @@ pub(crate) fn enforce_epistemic_and_egress_wall_with_visibility(
     envelope
 }
 
+fn execute_cortex_backend_recall(
+    cb: &CortexCoreBackend,
+    workspace_root: &Path,
+    params: &mut BackendRecallParams,
+    suppress_code_db: bool,
+    is_fresh_scoped_session: bool,
+) -> Result<BackendRecallOutput, (String, String)> {
+    let effective_code_budget = if cfg!(debug_assertions) && !params.code_db_budget.is_zero() {
+        params.code_db_budget.max(Duration::from_millis(250))
+    } else {
+        params.code_db_budget
+    };
+    let code_pool_opt = (!suppress_code_db)
+        .then(|| cb.engine.code_pool())
+        .flatten();
+    if !suppress_code_db && code_pool_opt.is_some() {
+        params.workspace_head_sha = cb.resolve_cached_git_head_sha(workspace_root);
+    }
+    let aug_budget = super::backend_ops_scip::compute_augment_prose_budget(effective_code_budget);
+    let (scip_aug_us, scip_aug_cause) = augment_prose_paths_from_scip(
+        code_pool_opt,
+        workspace_root,
+        params,
+        suppress_code_db,
+        Some(aug_budget),
+    );
+    let scip_aug_timed_out = scip_aug_cause.is_some();
+    let remaining_code_budget = if effective_code_budget.is_zero() {
+        Duration::ZERO
+    } else {
+        effective_code_budget.saturating_sub(Duration::from_micros(scip_aug_us))
+    };
+    let mut out = cb
+        .recall_with_code_db_policy_budgeted_cache_opt(
+            params,
+            suppress_code_db,
+            is_fresh_scoped_session,
+            None,
+            Some(remaining_code_budget),
+            !scip_aug_timed_out,
+        )
+        .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?;
+    super::backend_ops_scip::reconcile_scip_aug_recall_metrics(
+        &mut out,
+        scip_aug_us,
+        scip_aug_cause,
+        effective_code_budget,
+        remaining_code_budget,
+    );
+    Ok(out)
+}
+
 pub(crate) fn execute_recall_context(
     req: &RecallContextRequest,
     session: &AuthenticatedSession,
@@ -570,6 +634,7 @@ pub(crate) fn execute_recall_context(
         code_db_budget: state.config.code_db_sub_budget,
         active_paths: initial_paths,
         path_scope_mode,
+        workspace_head_sha: None,
     };
 
     let cortex_backend = state.backend.as_cortex_backend();
@@ -633,47 +698,13 @@ pub(crate) fn execute_recall_context(
             cb.recall_session_bootstrap(&params)
                 .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?
         } else {
-            let effective_code_budget = if cfg!(debug_assertions) && !params.code_db_budget.is_zero() {
-                params.code_db_budget.max(Duration::from_millis(250))
-            } else {
-                params.code_db_budget
-            };
-            let code_pool_opt = (!suppress_code_db)
-                .then(|| cb.engine.code_pool())
-                .flatten();
-            let aug_budget =
-                super::backend_ops_scip::compute_augment_prose_budget(effective_code_budget);
-            let (scip_aug_us, scip_aug_cause) = augment_prose_paths_from_scip(
-                code_pool_opt,
+            execute_cortex_backend_recall(
+                cb,
                 &session.canonical_workspace_root,
                 &mut params,
                 suppress_code_db,
-                Some(aug_budget),
-            );
-            let scip_aug_timed_out = scip_aug_cause.is_some();
-            let remaining_code_budget = if effective_code_budget.is_zero() {
-                Duration::ZERO
-            } else {
-                effective_code_budget.saturating_sub(Duration::from_micros(scip_aug_us))
-            };
-            let mut out = cb
-                .recall_with_code_db_policy_budgeted_cache_opt(
-                    &params,
-                    suppress_code_db,
-                    is_fresh_scoped_session,
-                    None,
-                    Some(remaining_code_budget),
-                    !scip_aug_timed_out,
-                )
-                .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?;
-            super::backend_ops_scip::reconcile_scip_aug_recall_metrics(
-                &mut out,
-                scip_aug_us,
-                scip_aug_cause,
-                effective_code_budget,
-                remaining_code_budget,
-            );
-            out
+                is_fresh_scoped_session,
+            )?
         }
     } else {
         state
@@ -1072,6 +1103,7 @@ mod tests {
                 code_db_budget: std::time::Duration::from_millis(15),
                 active_paths: Vec::new(),
                 path_scope_mode: PathGlobScopeMode::StrictFilter,
+                workspace_head_sha: None,
             })
             .expect("recall repo-a");
         assert_eq!(
@@ -1089,6 +1121,7 @@ mod tests {
                 code_db_budget: std::time::Duration::from_millis(15),
                 active_paths: Vec::new(),
                 path_scope_mode: PathGlobScopeMode::StrictFilter,
+                workspace_head_sha: None,
             })
             .expect("recall repo-b");
         assert_eq!(
@@ -2501,6 +2534,7 @@ mod tests {
             code_db_budget: state.config.code_db_sub_budget,
             active_paths: Vec::new(),
             path_scope_mode: PathGlobScopeMode::BoostOnly,
+            workspace_head_sha: None,
         };
         let code_pool = cb_ref.engine.code_pool();
         let _ = augment_prose_paths_from_scip(code_pool, &ws_canon, &mut dir_params, false, None);
@@ -2518,6 +2552,7 @@ mod tests {
             code_db_budget: state.config.code_db_sub_budget,
             active_paths: Vec::new(),
             path_scope_mode: PathGlobScopeMode::BoostOnly,
+            workspace_head_sha: None,
         };
         assert_eq!(
             augment_prose_paths_from_scip(code_pool, &ws_canon, &mut plain_params, false, None),
@@ -3332,6 +3367,147 @@ mod tests {
         assert!(cached_resp.cache_hit);
         assert_eq!(cached_resp.code_db_latency_us, 0);
         assert!(cached_resp.code_db_path_stats_state.is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn execute_recall_context_threads_cached_git_head_for_stale_scip_and_skips_when_suppressed() {
+        use cortex_core::{build_constitution_from_template, PolicyTemplateKind};
+        use std::fs;
+        use std::sync::Arc;
+
+        let base = std::env::temp_dir().join(format!(
+            "cx-rpc-git-head-stale-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let ws = base.join("ws");
+        let cortex_home = base.join("cortex-home");
+        fs::create_dir_all(ws.join(".git/refs/heads")).unwrap();
+        fs::create_dir_all(ws.join("_genesis")).unwrap();
+        fs::create_dir_all(&cortex_home).unwrap();
+
+        let head_1 = "1111111111111111111111111111111111111111";
+        let head_2 = "2222222222222222222222222222222222222222";
+        fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(ws.join(".git/refs/heads/main"), format!("{head_1}\n")).unwrap();
+
+        // Start private (`local_only` SCIP ceiling) to verify suppressed cloud recall skips HEAD cache.
+        let mut private_const =
+            build_constitution_from_template(PolicyTemplateKind::Balanced, Some("ws-stale-test"));
+        private_const.scip_sensitivity = Some(Sensitivity::LocalOnly);
+        fs::write(
+            ws.join("_genesis/constitution.yaml"),
+            serde_yaml::to_string(&private_const).unwrap(),
+        )
+        .unwrap();
+
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let db_path = cortex_home.join("cortex.sqlite");
+        let code_db_path = cortex_home.join("cortex_code.sqlite");
+        let engine = Arc::new(
+            cortex_core::CortexEngine::open_with_embedder(
+                &db_path,
+                Some(&code_db_path),
+                None,
+                None,
+                2,
+                Arc::new(cortex_core::DeterministicEmbedder::default()),
+            )
+            .expect("open engine"),
+        );
+        let ns = "ws:rpc-head-stale".to_string();
+        {
+            let cp = engine.code_pool().expect("code pool");
+            let conn = cp.acquire().expect("seed conn");
+            cortex_core::db::code_search::upsert_scip_meta_for_namespace(
+                &conn,
+                &ns,
+                "0.4.0",
+                head_1,
+                "2026-12-27T00:00:00Z",
+            )
+            .expect("seed meta");
+            cortex_core::db::upsert_scip_symbol_for_namespace(
+                &conn,
+                &ns,
+                Sensitivity::Shareable,
+                &cortex_core::ScipSymbol {
+                    file_path: "src/pipeline.rs".to_string(),
+                    symbol: "rust-analyzer cargo app 1.0 pipeline/hybrid_recall_pipeline()."
+                        .to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "hybrid_recall_pipeline".to_string(),
+                    doc_summary: Some("Hybrid recall pipeline".to_string()),
+                },
+            )
+            .expect("seed sym");
+        }
+
+        let backend = Arc::new(
+            crate::serve::CortexCoreBackend::new(Arc::clone(&engine))
+                .with_cortex_home(&cortex_home),
+        );
+        let state = DaemonState::new(
+            DaemonConfig::default(),
+            Arc::clone(&backend) as Arc<dyn crate::serve::RecallBackend>,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+        let sess = AuthenticatedSession {
+            canonical_workspace_root: ws_canon.clone(),
+            bound_namespace: ns,
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+            peer_tier: crate::ipc::peer_process::PeerAncestryTier::VerifiedHumanParent,
+        };
+        let prose_req = RecallContextRequest {
+            query: "inspect hybrid recall pipeline".to_string(),
+            namespace: None,
+            token_budget: cortex_core::DEFAULT_HOOK_TOKEN_BUDGET,
+            session_id: None,
+            active_paths: Vec::new(),
+            compaction_epoch: None,
+            session_bootstrap: false,
+        };
+
+        // 1. Suppressed cloud recall must NOT resolve or populate git_head_cache.
+        std::thread::sleep(Duration::from_millis(60));
+        let suppressed = execute_recall_context(&prose_req, &sess, &state).expect("suppressed");
+        assert_eq!(suppressed.code_symbols_count, 0);
+        assert!(backend.git_head_cache.lock().unwrap().is_empty());
+
+        // 2. Opt into shareable SCIP: fresh HEAD matches scip_meta -> prose recalls symbol.
+        private_const.scip_sensitivity = Some(Sensitivity::Shareable);
+        fs::write(
+            ws.join("_genesis/constitution.yaml"),
+            serde_yaml::to_string(&private_const).unwrap(),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        let fresh = execute_recall_context(&prose_req, &sess, &state).expect("fresh recall");
+        assert_eq!(fresh.code_symbols_count, 1);
+        assert!(backend.git_head_cache.lock().unwrap().contains_key(&ws_canon));
+
+        // 3. Advancing HEAD busts git_head_cache + QueryLruCache -> prose abstains, exact works.
+        fs::write(ws.join(".git/refs/heads/main"), format!("{head_2}\n")).unwrap();
+        let stale_prose =
+            execute_recall_context(&prose_req, &sess, &state).expect("stale prose recall");
+        assert!(!stale_prose.cache_hit);
+        assert_eq!(stale_prose.code_symbols_count, 0);
+
+        let exact_req = RecallContextRequest {
+            query: "inspect hybrid_recall_pipeline".to_string(),
+            ..prose_req
+        };
+        let stale_exact =
+            execute_recall_context(&exact_req, &sess, &state).expect("stale exact recall");
+        assert_eq!(stale_exact.code_symbols_count, 1);
 
         let _ = fs::remove_dir_all(&base);
     }

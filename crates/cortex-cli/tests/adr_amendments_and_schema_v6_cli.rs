@@ -168,6 +168,7 @@ fn h12_local_only_wall_across_daemon_wal_sync_bootstrap_and_admin_audit_revision
             code_db_budget: Duration::from_millis(200),
             active_paths: Vec::new(),
             path_scope_mode: PathGlobScopeMode::BoostOnly,
+            workspace_head_sha: None,
         })
         .unwrap();
 
@@ -210,6 +211,7 @@ fn h12_local_only_wall_across_daemon_wal_sync_bootstrap_and_admin_audit_revision
             code_db_budget: Duration::from_millis(200),
             active_paths: Vec::new(),
             path_scope_mode: PathGlobScopeMode::BoostOnly,
+            workspace_head_sha: None,
         })
         .unwrap();
     let base_cloud = cloud_out
@@ -250,6 +252,7 @@ fn h12_local_only_wall_across_daemon_wal_sync_bootstrap_and_admin_audit_revision
             code_db_budget: Duration::from_millis(200),
             active_paths: Vec::new(),
             path_scope_mode: PathGlobScopeMode::BoostOnly,
+            workspace_head_sha: None,
         })
         .unwrap();
     let base_local = local_out

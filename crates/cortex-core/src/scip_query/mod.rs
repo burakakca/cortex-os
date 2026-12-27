@@ -41,6 +41,7 @@ pub(crate) struct CodeSearchQuerySpec {
     pub(crate) allow_prefix: bool,
     pub(crate) is_multiword_non_code_prose: bool,
     pub(crate) is_mixed_long_prompt: bool,
+    pub(crate) has_structural_code_ident: bool,
     pub(crate) allow_test_symbols: bool,
     pub(crate) ws_word_count: usize,
     pub(super) raw_trimmed: String,

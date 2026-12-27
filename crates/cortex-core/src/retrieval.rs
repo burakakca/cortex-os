@@ -203,6 +203,54 @@ pub fn execute_hybrid_recall_for_paths(
     )
 }
 
+/// Structured execution options for [`execute_hybrid_recall_with_options`], replacing
+/// telescoping positional wrappers across daemon, cognitive, and core retrieval callers.
+#[derive(Clone, Copy)]
+pub struct RecallExecutionOptions<'a> {
+    pub code_pool: Option<&'a SqlitePool>,
+    pub preacquired_code_conn: Option<&'a crate::db::PooledConnection>,
+    pub code_db_budget: Option<Duration>,
+    pub decision_head: Option<&'a crate::ugate::DecisionHead>,
+    pub active_paths: &'a [String],
+    pub path_scope_mode: crate::path_globs::PathGlobScopeMode,
+    pub include_revoked: bool,
+    pub allow_cache_insert: bool,
+    pub workspace_head_sha: Option<&'a str>,
+    pub allow_multi_clause: bool,
+}
+
+impl Default for RecallExecutionOptions<'_> {
+    fn default() -> Self {
+        Self {
+            code_pool: None,
+            preacquired_code_conn: None,
+            code_db_budget: None,
+            decision_head: None,
+            active_paths: &[],
+            path_scope_mode: crate::path_globs::PathGlobScopeMode::StrictFilter,
+            include_revoked: true,
+            allow_cache_insert: true,
+            workspace_head_sha: None,
+            allow_multi_clause: true,
+        }
+    }
+}
+
+/// Execute hybrid recall with explicit [`RecallExecutionOptions`].
+pub fn execute_hybrid_recall_with_options(
+    cortex_pool: &SqlitePool,
+    rcu: &RcuIndex,
+    embedder: &dyn Embedder,
+    cache: &QueryLruCache,
+    req: &RecallRequest<'_>,
+    opts: &RecallExecutionOptions<'_>,
+) -> rusqlite::Result<RecallResponse> {
+    execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
+        cortex_pool, rcu, embedder, cache, req, opts,
+    )
+    .map(|(resp, _)| resp)
+}
+
 /// Path-aware hybrid recall supporting both [`PathGlobScopeMode::StrictFilter`] (explicit
 /// structured IDE/CLI/MCP `active_paths`) and [`PathGlobScopeMode::BoostOnly`] (prose-inferred
 /// fallback paths: `1.25x` match boost with zero out-of-scope exclusion).
@@ -212,10 +260,19 @@ pub fn execute_hybrid_recall_with_path_scope(
     embedder: &dyn Embedder, cache: &QueryLruCache, req: &RecallRequest<'_>,
     active_paths: &[String], path_scope_mode: crate::path_globs::PathGlobScopeMode,
 ) -> rusqlite::Result<RecallResponse> {
-    execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
-        cortex_pool, code_pool_opt, None, None, rcu, embedder, None, cache, req, active_paths, path_scope_mode, true, true,
+    execute_hybrid_recall_with_options(
+        cortex_pool,
+        rcu,
+        embedder,
+        cache,
+        req,
+        &RecallExecutionOptions {
+            code_pool: code_pool_opt,
+            active_paths,
+            path_scope_mode,
+            ..Default::default()
+        },
     )
-    .map(|(resp, _)| resp)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -225,11 +282,21 @@ pub fn execute_hybrid_recall_with_path_scope_budgeted(
     rcu: &RcuIndex, embedder: &dyn Embedder, cache: &QueryLruCache, req: &RecallRequest<'_>,
     active_paths: &[String], path_scope_mode: crate::path_globs::PathGlobScopeMode,
 ) -> rusqlite::Result<RecallResponse> {
-    execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
-        cortex_pool, code_pool_opt, preacquired_code_conn, code_db_budget, rcu, embedder, None, cache,
-        req, active_paths, path_scope_mode, true, true,
+    execute_hybrid_recall_with_options(
+        cortex_pool,
+        rcu,
+        embedder,
+        cache,
+        req,
+        &RecallExecutionOptions {
+            code_pool: code_pool_opt,
+            preacquired_code_conn,
+            code_db_budget,
+            active_paths,
+            path_scope_mode,
+            ..Default::default()
+        },
     )
-    .map(|(resp, _)| resp)
 }
 
 /// Path-aware hybrid recall with an explicit [`crate::ugate::DecisionHead`] for SCIP-only
@@ -242,9 +309,21 @@ pub fn execute_hybrid_recall_with_path_scope_budgeted_and_head(
     cache: &QueryLruCache, req: &RecallRequest<'_>, active_paths: &[String],
     path_scope_mode: crate::path_globs::PathGlobScopeMode,
 ) -> rusqlite::Result<RecallResponse> {
-    execute_hybrid_recall_with_path_scope_budgeted_and_head_cache_opt(
-        cortex_pool, code_pool_opt, preacquired_code_conn, code_db_budget, rcu, embedder,
-        decision_head, cache, req, active_paths, path_scope_mode, true,
+    execute_hybrid_recall_with_options(
+        cortex_pool,
+        rcu,
+        embedder,
+        cache,
+        req,
+        &RecallExecutionOptions {
+            code_pool: code_pool_opt,
+            preacquired_code_conn,
+            code_db_budget,
+            decision_head,
+            active_paths,
+            path_scope_mode,
+            ..Default::default()
+        },
     )
 }
 
@@ -258,11 +337,23 @@ pub fn execute_hybrid_recall_with_path_scope_budgeted_and_head_cache_opt(
     cache: &QueryLruCache, req: &RecallRequest<'_>, active_paths: &[String],
     path_scope_mode: crate::path_globs::PathGlobScopeMode, allow_cache_insert: bool,
 ) -> rusqlite::Result<RecallResponse> {
-    execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
-        cortex_pool, code_pool_opt, preacquired_code_conn, code_db_budget, rcu, embedder,
-        decision_head, cache, req, active_paths, path_scope_mode, true, allow_cache_insert,
+    execute_hybrid_recall_with_options(
+        cortex_pool,
+        rcu,
+        embedder,
+        cache,
+        req,
+        &RecallExecutionOptions {
+            code_pool: code_pool_opt,
+            preacquired_code_conn,
+            code_db_budget,
+            decision_head,
+            active_paths,
+            path_scope_mode,
+            allow_cache_insert,
+            ..Default::default()
+        },
     )
-    .map(|(resp, _)| resp)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -273,8 +364,19 @@ pub(crate) fn execute_hybrid_recall_with_path_scope_and_qvec_with_head(
     path_scope_mode: crate::path_globs::PathGlobScopeMode,
 ) -> rusqlite::Result<(RecallResponse, Option<Vec<f32>>)> {
     execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
-        cortex_pool, code_pool_opt, None, None, rcu, embedder, decision_head, cache, req,
-        active_paths, path_scope_mode, true, true,
+        cortex_pool,
+        rcu,
+        embedder,
+        cache,
+        req,
+        &RecallExecutionOptions {
+            code_pool: code_pool_opt,
+            decision_head,
+            active_paths,
+            path_scope_mode,
+            allow_multi_clause: false,
+            ..Default::default()
+        },
     )
 }
 
@@ -285,8 +387,17 @@ pub(crate) fn execute_hybrid_recall_active_only_with_qvec_with_head(
     req: &RecallRequest<'_>,
 ) -> rusqlite::Result<(RecallResponse, Option<Vec<f32>>)> {
     execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
-        cortex_pool, None, None, None, rcu, embedder, decision_head, cache, req, &[],
-        crate::path_globs::PathGlobScopeMode::StrictFilter, false, true,
+        cortex_pool,
+        rcu,
+        embedder,
+        cache,
+        req,
+        &RecallExecutionOptions {
+            decision_head,
+            include_revoked: false,
+            allow_multi_clause: false,
+            ..Default::default()
+        },
     )
 }
 
@@ -388,43 +499,31 @@ fn run_acyclic_fts_and_vector_stages(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
-    cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>,
-    preacquired_code_conn: Option<&crate::db::PooledConnection>, code_db_budget: Option<Duration>,
-    rcu: &RcuIndex, embedder: &dyn Embedder, decision_head_opt: Option<&crate::ugate::DecisionHead>,
-    cache: &QueryLruCache, req: &RecallRequest<'_>, active_paths: &[String],
-    path_scope_mode: crate::path_globs::PathGlobScopeMode, include_revoked: bool,
-    allow_cache_insert: bool,
-) -> rusqlite::Result<(RecallResponse, Option<Vec<f32>>)> {
-    let started = Instant::now();
-    let effective_egress = normalize_retrieval_egress(req.egress_mode);
-    let normalized_query = req.query.trim().to_lowercase();
-    let top_k = req.top_k.max(1);
-    let candidate_k = (top_k * 4).clamp(16, 64);
-
-    let pre_stamp_started =
-        (preacquired_code_conn.is_some() || code_pool_opt.is_some()).then(Instant::now);
-    let (code_db_stamp, pre_stamp_cause) =
-        crate::db::code_search_paths::query_code_db_cache_stamp_opt(
-            preacquired_code_conn, code_pool_opt, req.namespace, code_db_budget,
-        )?;
-    let pre_stamp_us = pre_stamp_started
-        .map(|s| s.elapsed().as_micros() as u64)
-        .unwrap_or(0);
-
-    let snap = rcu.load_snapshot();
-    let cache_gen = cache.recall_generation();
+fn build_recall_cache_key(
+    req: &RecallRequest<'_>,
+    effective_egress: &'static str,
+    snap: &ActiveSnapshot,
+    top_k: usize,
+    code_db_stamp: Option<crate::db::CodeDbCacheStamp>,
+    embedder: &dyn Embedder,
+    opts: &RecallExecutionOptions<'_>,
+) -> (CacheKey, Option<String>) {
+    let has_code_db = opts.code_pool.is_some() || opts.preacquired_code_conn.is_some();
+    let workspace_head_sha = if has_code_db {
+        crate::util::normalize_workspace_head_sha(opts.workspace_head_sha)
+    } else {
+        None
+    };
     let decision_head_fingerprint = if embedder.is_neural_e5() {
-        Some(match decision_head_opt {
+        Some(match opts.decision_head {
             Some(head) => head.fingerprint(),
             None => crate::ugate::DecisionHead::v2_calibrated_mlp().fingerprint(),
         })
     } else {
         None
     };
-    let mut cache_key = CacheKey {
-        normalized_query: normalized_query.clone(),
+    let key = CacheKey {
+        normalized_query: req.query.trim().to_string(),
         namespace: req.namespace.to_string(),
         egress_mode: effective_egress,
         snapshot_epoch: snap.snapshot_epoch,
@@ -440,11 +539,50 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
             }
         }),
         code_db_stamp,
-        active_paths: active_paths.to_vec(),
-        path_scope_mode,
+        workspace_head_sha: workspace_head_sha.clone(),
+        active_paths: opts.active_paths.to_vec(),
+        path_scope_mode: opts.path_scope_mode,
         decision_head_fingerprint,
-        include_revoked,
+        include_revoked: opts.include_revoked,
+        allow_multi_clause: opts.allow_multi_clause,
     };
+    (key, workspace_head_sha)
+}
+
+fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
+    cortex_pool: &SqlitePool,
+    rcu: &RcuIndex,
+    embedder: &dyn Embedder,
+    cache: &QueryLruCache,
+    req: &RecallRequest<'_>,
+    opts: &RecallExecutionOptions<'_>,
+) -> rusqlite::Result<(RecallResponse, Option<Vec<f32>>)> {
+    let started = Instant::now();
+    let effective_egress = normalize_retrieval_egress(req.egress_mode);
+    let top_k = req.top_k.max(1);
+    let candidate_k = (top_k * 4).clamp(16, 64);
+
+    let pre_stamp_started =
+        (opts.preacquired_code_conn.is_some() || opts.code_pool.is_some()).then(Instant::now);
+    let (code_db_stamp, pre_stamp_cause) =
+        crate::db::code_search_paths::query_code_db_cache_stamp_opt(
+            opts.preacquired_code_conn, opts.code_pool, req.namespace, opts.code_db_budget,
+        )?;
+    let pre_stamp_us = pre_stamp_started
+        .map(|s| s.elapsed().as_micros() as u64)
+        .unwrap_or(0);
+
+    let snap = rcu.load_snapshot();
+    let cache_gen = cache.recall_generation();
+    let (mut cache_key, workspace_head_sha) = build_recall_cache_key(
+        req,
+        effective_egress,
+        &snap,
+        top_k,
+        code_db_stamp,
+        embedder,
+        opts,
+    );
 
     if pre_stamp_cause.is_none() && let Some(mut cached) = cache.get(&cache_key) {
         cached.cache_hit = true;
@@ -463,15 +601,16 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
     // active and revoked governance records remain governed solely by calibrated cosine/FTS floors.
     let is_confident_chatter = should_skip_scip_for_chatter_opt(
         embedder,
-        decision_head_opt,
+        opts.decision_head,
         req.query,
         &query_vec,
-        active_paths,
+        opts.active_paths,
     );
 
-    let has_active_paths = crate::path_globs::has_meaningful_active_paths(active_paths);
+    let has_active_paths = crate::path_globs::has_meaningful_active_paths(opts.active_paths);
     let strict_path_filter =
-        path_scope_mode == crate::path_globs::PathGlobScopeMode::StrictFilter && has_active_paths;
+        opts.path_scope_mode == crate::path_globs::PathGlobScopeMode::StrictFilter
+            && has_active_paths;
     let AcyclicRecallStageResult {
         vec_hits,
         fts_out,
@@ -487,10 +626,10 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         &query_vec,
         candidate_k,
         strict_path_filter,
-        include_revoked,
+        opts.include_revoked,
     )?;
     let fts_hits = fts_out.hits;
-    let revoked_rows: Vec<NodeRecord> = if include_revoked {
+    let revoked_rows: Vec<NodeRecord> = if opts.include_revoked {
         filter_revoked_rows_by_semantics(
             req.query,
             embedder,
@@ -502,7 +641,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
                         || crate::path_globs::evaluate_node_path_scope_with_excludes(
                             &r.body,
                             snap.exclude_path_globs_for(req.namespace, &r.uid),
-                            active_paths,
+                            opts.active_paths,
                         )
                         .match_kind
                             != PathGlobMatch::Excluded
@@ -621,8 +760,8 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
 
     let filtered = normative_rescue::scope_recall_candidates(
         candidates,
-        active_paths,
-        path_scope_mode,
+        opts.active_paths,
+        opts.path_scope_mode,
         &snap,
         req.namespace,
         effective_egress,
@@ -778,16 +917,16 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         .collect();
 
     let scip_skipped =
-        is_confident_chatter || (preacquired_code_conn.is_none() && code_pool_opt.is_none());
+        is_confident_chatter || (opts.preacquired_code_conn.is_none() && opts.code_pool.is_none());
     let code_started = (!scip_skipped).then(Instant::now);
     // Prose-inferred `BoostOnly` paths boost ADR `path_globs` only; pass `&[]` to SCIP so
     // casual path mentions never activate open-IDE-tab fallback symbol injection (explicit
     // file mentions in `req.query` are handled directly by SCIP path target matching).
     let scip_active_paths: &[String] =
-        if path_scope_mode == crate::path_globs::PathGlobScopeMode::BoostOnly {
+        if opts.path_scope_mode == crate::path_globs::PathGlobScopeMode::BoostOnly {
             &[]
         } else {
-            active_paths
+            opts.active_paths
         };
     let (code_symbols, code_db_timeout_cause, code_db_stats_complete, post_stamp_opt, code_db_path_stats_state) =
         if is_confident_chatter {
@@ -795,12 +934,21 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         } else if let Some(cause) = pre_stamp_cause {
             (Vec::new(), Some(cause), false, None, None)
         } else {
-            let post_deadline = code_db_budget.and_then(|b| {
+            let post_deadline = opts.code_db_budget.and_then(|b| {
                 Instant::now().checked_add(b.saturating_sub(Duration::from_micros(pre_stamp_us)))
             });
             crate::db::code_search_paths::run_post_embed_scip_lookup(
-                preacquired_code_conn, code_pool_opt, req.namespace, effective_egress, req.query,
-                scip_active_paths, 8, post_deadline,
+                opts.preacquired_code_conn,
+                opts.code_pool,
+                crate::db::code_search::CodeSearchQueryOpts {
+                    namespace: req.namespace,
+                    effective_egress,
+                    raw_query: req.query,
+                    active_paths: scip_active_paths,
+                    limit: 8,
+                    workspace_head_sha: workspace_head_sha.as_deref(),
+                },
+                post_deadline,
             )?
         };
     let code_db_timed_out = code_db_timeout_cause.is_some();
@@ -818,7 +966,7 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
                 .unwrap_or(0),
         )
     };
-    let chatter_abstained = include_revoked
+    let chatter_abstained = opts.include_revoked
         && is_confident_chatter
         && active_hits.is_empty()
         && revoked_decisions.is_empty();
@@ -841,7 +989,11 @@ fn execute_hybrid_recall_with_path_scope_and_qvec_budgeted(
         code_symbols,
     };
 
-    if allow_cache_insert && pre_stamp_cause.is_none() && !code_db_timed_out && code_db_stats_complete {
+    if opts.allow_cache_insert
+        && pre_stamp_cause.is_none()
+        && !code_db_timed_out
+        && code_db_stats_complete
+    {
         cache.insert_if_generation(cache_key, response.clone(), cache_gen);
     }
     Ok((response, Some(query_vec)))
@@ -5340,5 +5492,240 @@ echo ok\n\
                 );
             }
         }
+    }
+
+    #[test]
+    fn cache_key_isolates_workspace_head_case_preacquired_conn_multi_clause_and_in_memory_meta() {
+        let cortex_pool = SqlitePool::open_cortex_in_memory(2).expect("cortex pool");
+        let code_pool = SqlitePool::open_code_in_memory(2).expect("code pool");
+        let embedder = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(embedder.model_id());
+        let cache = QueryLruCache::new(64);
+        let ns = "ws:cache-key-coherence";
+        let sha_a = "1111111111111111111111111111111111111111";
+        let sha_b = "2222222222222222222222222222222222222222";
+
+        {
+            let code_conn = code_pool.acquire().expect("seed code");
+            crate::db::code_search_store::upsert_scip_meta_for_namespace(
+                &code_conn,
+                ns,
+                "0.4.0",
+                sha_a,
+                "2026-12-27T00:00:00Z",
+            )
+            .expect("seed meta");
+            upsert_scip_symbol_for_namespace(
+                &code_conn,
+                ns,
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: "crates/app/src/recall.rs".to_string(),
+                    symbol: "rust-analyzer cargo app 1.0 recall/hybrid_recall_pipeline()."
+                        .to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "hybrid_recall_pipeline".to_string(),
+                    doc_summary: Some("Hybrid recall pipeline".to_string()),
+                },
+            )
+            .expect("seed sym");
+        }
+
+        let req = RecallRequest {
+            query: "hybrid recall pipeline",
+            namespace: ns,
+            egress_mode: "cloud_llm",
+            top_k: 6,
+            token_budget: 1024,
+            now_iso_opt: None,
+        };
+
+        // 1. Fresh HEAD hits SCIP and populates QueryLruCache; repeat hits cache.
+        let r1 = execute_hybrid_recall_with_options(
+            &cortex_pool,
+            &rcu,
+            &embedder,
+            &cache,
+            &req,
+            &RecallExecutionOptions {
+                code_pool: Some(&code_pool),
+                workspace_head_sha: Some(sha_a),
+                ..Default::default()
+            },
+        )
+        .expect("r1");
+        assert!(!r1.cache_hit);
+        assert_eq!(r1.code_symbols.len(), 1);
+
+        let r2 = execute_hybrid_recall_with_options(
+            &cortex_pool,
+            &rcu,
+            &embedder,
+            &cache,
+            &req,
+            &RecallExecutionOptions {
+                code_pool: Some(&code_pool),
+                workspace_head_sha: Some(&sha_a.to_ascii_uppercase()),
+                ..Default::default()
+            },
+        )
+        .expect("r2");
+        assert!(r2.cache_hit, "case-normalized identical HEAD must hit cache");
+
+        // 2. Advancing HEAD misses cache and switches SCIP to stale exact-only mode.
+        let r_stale = execute_hybrid_recall_with_options(
+            &cortex_pool,
+            &rcu,
+            &embedder,
+            &cache,
+            &req,
+            &RecallExecutionOptions {
+                code_pool: Some(&code_pool),
+                workspace_head_sha: Some(sha_b),
+                ..Default::default()
+            },
+        )
+        .expect("r_stale");
+        assert!(!r_stale.cache_hit);
+        assert!(r_stale.code_symbols.is_empty());
+
+        // 3. Updating scip_meta on another pooled connection invalidates in-memory CodeDbCacheStamp.
+        {
+            let writer = code_pool.acquire().expect("writer");
+            let reader = code_pool.acquire().expect("reader");
+            crate::db::code_search_store::upsert_scip_meta_for_namespace(
+                &writer,
+                ns,
+                "0.4.0",
+                sha_b,
+                "2026-12-27T00:01:00Z",
+            )
+            .expect("update meta to sha_b");
+            let r_fresh_again = execute_hybrid_recall_with_options(
+                &cortex_pool,
+                &rcu,
+                &embedder,
+                &cache,
+                &req,
+                &RecallExecutionOptions {
+                    preacquired_code_conn: Some(&reader),
+                    workspace_head_sha: Some(sha_b),
+                    ..Default::default()
+                },
+            )
+            .expect("r_fresh_again");
+            assert!(!r_fresh_again.cache_hit);
+            assert_eq!(r_fresh_again.code_symbols.len(), 1);
+
+            // Preacquired conn with code_pool = None preserves workspace_head_sha in CacheKey.
+            let r_preacq_stale = execute_hybrid_recall_with_options(
+                &cortex_pool,
+                &rcu,
+                &embedder,
+                &cache,
+                &req,
+                &RecallExecutionOptions {
+                    preacquired_code_conn: Some(&reader),
+                    workspace_head_sha: Some(sha_a),
+                    ..Default::default()
+                },
+            )
+            .expect("r_preacq_stale");
+            assert!(!r_preacq_stale.cache_hit);
+            assert!(r_preacq_stale.code_symbols.is_empty());
+        }
+
+        // 4. Without code_pool AND without preacquired_code_conn, workspace_head_sha is ignored.
+        let no_code_a = execute_hybrid_recall_with_options(
+            &cortex_pool,
+            &rcu,
+            &embedder,
+            &cache,
+            &req,
+            &RecallExecutionOptions {
+                workspace_head_sha: Some(sha_a),
+                ..Default::default()
+            },
+        )
+        .expect("no_code_a");
+        assert!(!no_code_a.cache_hit);
+        let no_code_b = execute_hybrid_recall_with_options(
+            &cortex_pool,
+            &rcu,
+            &embedder,
+            &cache,
+            &req,
+            &RecallExecutionOptions {
+                workspace_head_sha: Some(sha_b),
+                ..Default::default()
+            },
+        )
+        .expect("no_code_b");
+        assert!(
+            no_code_b.cache_hit,
+            "workspace_head_sha must be forced to None when code DB is absent"
+        );
+
+        // 5. Case-preserving trimmed CacheKey isolates CamelCase vs lowercase while matching trim.
+        let req_camel = RecallRequest {
+            query: "MaintainersLookup",
+            ..req
+        };
+        let req_camel_ws = RecallRequest {
+            query: "  MaintainersLookup  ",
+            ..req
+        };
+        let req_lower = RecallRequest {
+            query: "maintainerslookup",
+            ..req
+        };
+        let c1 = execute_hybrid_recall_with_options(
+            &cortex_pool,
+            &rcu,
+            &embedder,
+            &cache,
+            &req_camel,
+            &RecallExecutionOptions::default(),
+        )
+        .expect("c1");
+        assert!(!c1.cache_hit);
+        let c2 = execute_hybrid_recall_with_options(
+            &cortex_pool,
+            &rcu,
+            &embedder,
+            &cache,
+            &req_camel_ws,
+            &RecallExecutionOptions::default(),
+        )
+        .expect("c2");
+        assert!(c2.cache_hit, "trimmed whitespace must share CacheKey");
+        let c_lower = execute_hybrid_recall_with_options(
+            &cortex_pool,
+            &rcu,
+            &embedder,
+            &cache,
+            &req_lower,
+            &RecallExecutionOptions::default(),
+        )
+        .expect("c_lower");
+        assert!(
+            !c_lower.cache_hit,
+            "CamelCase vs lowercase queries must not cross-pollute CacheKey"
+        );
+
+        // 6. allow_multi_clause isolates multi-clause vs single-clause callers cleanly.
+        let single_clause = execute_hybrid_recall_with_options(
+            &cortex_pool,
+            &rcu,
+            &embedder,
+            &cache,
+            &req_camel,
+            &RecallExecutionOptions {
+                allow_multi_clause: false,
+                ..Default::default()
+            },
+        )
+        .expect("single_clause");
+        assert!(!single_clause.cache_hit);
     }
 }

@@ -16,7 +16,7 @@ use std::path::Path;
 const MAX_STAT_WALK_ENTRIES: usize = 512;
 const MAX_RULES_DIR_DEPTH: usize = 8;
 
-fn stat_fingerprint_from_meta(meta: &fs::Metadata) -> FileStatFingerprint {
+pub(super) fn stat_fingerprint_from_meta(meta: &fs::Metadata) -> FileStatFingerprint {
     FileStatFingerprint {
         dev: meta.dev(),
         ino: meta.ino(),
@@ -28,33 +28,54 @@ fn stat_fingerprint_from_meta(meta: &fs::Metadata) -> FileStatFingerprint {
     }
 }
 
-/// Returns `true` when every stat timestamp in `fp` is strictly older than the current
-/// wall-clock second, preventing same-second in-place edits on coarse-mtime filesystems from
-/// populating a stale cache entry.
-pub(super) fn is_fingerprint_cache_safe(fp: &WorkspacePolicyFingerprint) -> bool {
+/// Returns `true` when `f`'s timestamps are strictly outside the coarse-mtime ambiguity window
+/// (`>= 50 ms` old for sub-second timestamps, or strictly prior wall-clock second for
+/// `nanos == 0` filesystems) relative to `(now_secs, now_ns)`.
+pub(super) fn is_file_stat_cache_safe_at(
+    f: &FileStatFingerprint,
+    now_secs: i64,
+    now_ns: i128,
+) -> bool {
+    const COARSE_TICK_GUARD_NS: i128 = 50_000_000;
+    const NANOS_PER_SEC: i64 = 1_000_000_000;
+    if now_secs <= 0
+        || f.mtime_secs < 0
+        || f.ctime_secs < 0
+        || !(0..NANOS_PER_SEC).contains(&f.mtime_nanos)
+        || !(0..NANOS_PER_SEC).contains(&f.ctime_nanos)
+    {
+        return false;
+    }
+    if f.mtime_nanos == 0 && f.ctime_nanos == 0 {
+        return f.mtime_secs < now_secs && f.ctime_secs < now_secs;
+    }
+    let m_ns = i128::from(f.mtime_secs) * 1_000_000_000 + i128::from(f.mtime_nanos);
+    let c_ns = i128::from(f.ctime_secs) * 1_000_000_000 + i128::from(f.ctime_nanos);
+    now_ns.saturating_sub(m_ns) >= COARSE_TICK_GUARD_NS
+        && now_ns.saturating_sub(c_ns) >= COARSE_TICK_GUARD_NS
+}
+
+/// Sample current wall-clock time once and return `(now_secs, now_ns)`.
+pub(super) fn current_unix_secs_and_ns() -> (i64, i128) {
     let now_dur = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     let now_ns = i128::from(now_dur.as_secs()) * 1_000_000_000 + i128::from(now_dur.subsec_nanos());
-    let now_secs = now_dur.as_secs() as i64;
-    if now_secs <= 0 {
-        return false;
-    }
-    // Guard against both 1-second coarse filesystems (`nanos == 0`: skip entire current second)
-    // and Linux ~4ms coarse timer ticks (skip files modified within the trailing 50 ms).
-    const COARSE_TICK_GUARD_NS: i128 = 50_000_000;
-    let single_safe = |f: &FileStatFingerprint| {
-        if f.mtime_secs < 0 || f.ctime_secs < 0 {
-            return false;
-        }
-        if f.mtime_nanos == 0 && f.ctime_nanos == 0 {
-            return f.mtime_secs < now_secs && f.ctime_secs < now_secs;
-        }
-        let m_ns = i128::from(f.mtime_secs) * 1_000_000_000 + i128::from(f.mtime_nanos);
-        let c_ns = i128::from(f.ctime_secs) * 1_000_000_000 + i128::from(f.ctime_nanos);
-        now_ns.saturating_sub(m_ns) >= COARSE_TICK_GUARD_NS
-            && now_ns.saturating_sub(c_ns) >= COARSE_TICK_GUARD_NS
-    };
+    (now_dur.as_secs() as i64, now_ns)
+}
+
+/// Convenience wrapper around [`is_file_stat_cache_safe_at`] for a single file stat fingerprint.
+#[cfg(test)]
+pub(super) fn is_file_stat_cache_safe(f: &FileStatFingerprint) -> bool {
+    let (now_secs, now_ns) = current_unix_secs_and_ns();
+    is_file_stat_cache_safe_at(f, now_secs, now_ns)
+}
+
+/// Returns `true` when every stat timestamp in `fp` is strictly outside the coarse-mtime
+/// ambiguity window, preventing same-second/same-tick in-place edits from caching stale data.
+pub(super) fn is_fingerprint_cache_safe(fp: &WorkspacePolicyFingerprint) -> bool {
+    let (now_secs, now_ns) = current_unix_secs_and_ns();
+    let single_safe = |f: &FileStatFingerprint| is_file_stat_cache_safe_at(f, now_secs, now_ns);
     let opt_safe = |opt: &Option<FileStatFingerprint>| opt.as_ref().is_none_or(single_safe);
     single_safe(&fp.workspace_dir)
         && opt_safe(&fp.genesis_dir)
@@ -234,27 +255,8 @@ pub(super) fn compute_workspace_policy_fingerprint(
 }
 
 pub(super) fn is_adr_dirs_fingerprint_cache_safe(fp: &AdrDirsStatFingerprint) -> bool {
-    let now_dur = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let now_ns = i128::from(now_dur.as_secs()) * 1_000_000_000 + i128::from(now_dur.subsec_nanos());
-    let now_secs = now_dur.as_secs() as i64;
-    if now_secs <= 0 {
-        return false;
-    }
-    const COARSE_TICK_GUARD_NS: i128 = 50_000_000;
-    let single_safe = |f: &FileStatFingerprint| {
-        if f.mtime_secs < 0 || f.ctime_secs < 0 {
-            return false;
-        }
-        if f.mtime_nanos == 0 && f.ctime_nanos == 0 {
-            return f.mtime_secs < now_secs && f.ctime_secs < now_secs;
-        }
-        let m_ns = i128::from(f.mtime_secs) * 1_000_000_000 + i128::from(f.mtime_nanos);
-        let c_ns = i128::from(f.ctime_secs) * 1_000_000_000 + i128::from(f.ctime_nanos);
-        now_ns.saturating_sub(m_ns) >= COARSE_TICK_GUARD_NS
-            && now_ns.saturating_sub(c_ns) >= COARSE_TICK_GUARD_NS
-    };
+    let (now_secs, now_ns) = current_unix_secs_and_ns();
+    let single_safe = |f: &FileStatFingerprint| is_file_stat_cache_safe_at(f, now_secs, now_ns);
     let opt_safe = |opt: &Option<FileStatFingerprint>| opt.as_ref().is_none_or(single_safe);
     single_safe(&fp.workspace_dir)
         && opt_safe(&fp.docs_dir)

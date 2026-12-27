@@ -217,6 +217,49 @@ pub(crate) fn query_has_strong_non_hyphen_code_token(raw_query: &str) -> bool {
         .any(is_strong_non_hyphen_code_word)
 }
 
+/// Count internal `lowercase -> Uppercase` code-point transitions inside `raw`, skipping
+/// non-precomposable Unicode combining marks (`Mn`/`Mc`/`Me`) and internal ASCII digits without
+/// resetting `prev_lower` (so `Sha256Verifier` and `Ed25519Keypair` register a case hump).
+pub(super) fn count_lower_to_upper_transitions(raw: &str) -> usize {
+    let mut transitions = 0usize;
+    let mut prev_lower = false;
+    for ch in raw.chars() {
+        if crate::util::is_combining_mark(ch) || ch.is_ascii_digit() {
+            continue;
+        }
+        if prev_lower && ch.is_uppercase() {
+            transitions += 1;
+        }
+        prev_lower = ch.is_lowercase();
+    }
+    transitions
+}
+
+/// Returns `true` when `raw` is a structural multi-hump or long `CamelCase` code identifier:
+/// `>= 2` internal `lower -> Upper` transitions (e.g. `PolicyLockVerifier`, `PolicyLockV2Verifier`)
+/// OR `1` transition with `>= 12` non-combining chars (e.g. `MaintainersLookup`, `PreInvocation`,
+/// `Sha256Verifier`, `settleInvoice`), excluding shorter brand/platform names (`GitHub`, `SQLite`,
+/// `OpenCode`, `TypeScript`, `PostgreSQL`, `OAuth`, `OAuth2`, `macOS`).
+pub(super) fn is_structural_camel_ident(raw: &str) -> bool {
+    let transitions = count_lower_to_upper_transitions(raw);
+    let non_combining_len = raw
+        .chars()
+        .filter(|&ch| !crate::util::is_combining_mark(ch))
+        .count();
+    transitions >= 2 || (transitions == 1 && non_combining_len >= 12)
+}
+
+/// Returns `true` when `core` is a `::`-qualified code identifier with at least two
+/// alphanumeric segments (e.g. `SqlitePool::acquire`, `crate::util::commit_shas_match`).
+pub(super) fn is_structural_double_colon_ident(core: &str) -> bool {
+    core.contains("::")
+        && core
+            .split("::")
+            .filter(|seg| seg.chars().any(char::is_alphanumeric))
+            .count()
+            >= 2
+}
+
 fn is_test_segment(seg: &str) -> bool {
     matches!(seg, "tests" | "test" | "__tests__")
         || seg.ends_with("_tests")

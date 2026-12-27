@@ -572,6 +572,103 @@ impl CodeSearchQuerySpec {
         false
     }
 
+    /// Test-symbol exclusion check: permits test symbols only when the query explicitly signals
+    /// test intent or directly names a test symbol/file via a code-shaped token.
+    pub(crate) fn passes_test_symbol_guard(
+        &self,
+        file_path: &str,
+        symbol: &str,
+        display_name: &str,
+    ) -> bool {
+        if !is_test_scip_symbol(file_path, symbol) || self.allow_test_symbols {
+            return true;
+        }
+        if self.code_shaped_cores.is_empty() {
+            return false;
+        }
+        let disp_lower = crate::util::lower_token(display_name);
+        let fp_lower = crate::util::lower_token(&file_path.trim().replace('\\', "/"));
+        let fp_fname = fp_lower.rsplit('/').next().unwrap_or(fp_lower.as_str());
+        let sym_clean = crate::util::lower_token(
+            strip_scip_symbol_prefix(symbol).trim_end_matches(['.', '#', '(', ')']),
+        );
+        self.code_shaped_cores.iter().any(|core| {
+            let clean_core = core.trim_end_matches(['.', '#', '(', ')']);
+            clean_core.chars().count() >= 4
+                && clean_core.chars().any(|ch| ch.is_ascii_alphabetic())
+                && (disp_lower == clean_core
+                    || fp_fname == clean_core
+                    || ends_with_path_segment(&fp_lower, clean_core)
+                    || sym_clean == clean_core)
+        })
+    }
+
+    /// Strict display-name-only prose coherence check used when an unindexed structural code
+    /// identifier missed exact lookup: scores strictly against `own_identifier_segments`
+    /// (excluding module/file path segments) over non-primary query prose tokens without prefix
+    /// expansion, requiring `>= 2` distinct non-ubiquitous atomic identifier segment matches.
+    pub(crate) fn passes_strict_unindexed_prose_coherence(
+        &self,
+        file_path: &str,
+        symbol: &str,
+        display_name: &str,
+        ubiquitous_path_tokens: &HashSet<String>,
+        ubiquitous_symbol_tokens: &HashSet<String>,
+    ) -> bool {
+        if is_test_scip_symbol(file_path, symbol) && !self.allow_test_symbols {
+            return false;
+        }
+        let own_segs = own_identifier_segments(display_name, ubiquitous_path_tokens);
+        if own_segs.len() < 2 {
+            return false;
+        }
+        let prose_tokens: Vec<&str> = self
+            .prose_coherence_tokens
+            .iter()
+            .filter(|tok| {
+                !self.primary_code_tokens.iter().any(|p| p == *tok)
+                    && !ubiquitous_path_tokens.contains(tok.as_str())
+            })
+            .map(String::as_str)
+            .collect();
+        if prose_tokens.len() < 2 {
+            return false;
+        }
+        let long_tok_count = prose_tokens
+            .iter()
+            .filter(|tok| tok.chars().count() >= 4)
+            .count();
+        let min_tok_len = if long_tok_count >= 2 { 4usize } else { 3usize };
+        let (mut matched_own, mut matched_specific_own) = (0usize, 0usize);
+        let mut matched_specific_tok_indices: HashSet<usize> = HashSet::new();
+        for seg in &own_segs {
+            let seg_is_ubiq_sym = ubiquitous_symbol_tokens.contains(seg.as_str());
+            let mut hit = false;
+            let mut hit_specific = false;
+            for (tok_idx, &tok) in prose_tokens.iter().enumerate() {
+                if tok.chars().count() < min_tok_len {
+                    continue;
+                }
+                if seg_matches_query_token(seg.as_str(), tok, false) {
+                    hit = true;
+                    if !seg_is_ubiq_sym && !ubiquitous_symbol_tokens.contains(tok) {
+                        hit_specific = true;
+                        matched_specific_tok_indices.insert(tok_idx);
+                    }
+                }
+            }
+            if hit {
+                matched_own += 1;
+                if hit_specific {
+                    matched_specific_own += 1;
+                }
+            }
+        }
+        matched_own >= 2
+            && matched_specific_own >= 2
+            && matched_specific_tok_indices.len() >= 2
+    }
+
     /// Evaluate whether a candidate SCIP symbol passes language-agnostic test-exclusion,
     /// mixed-prompt code-token/path coherence, and multi-word prose coherence using both
     /// workspace path-segment DF and symbol-token DF.
@@ -583,28 +680,8 @@ impl CodeSearchQuerySpec {
         ubiquitous_path_tokens: &HashSet<String>,
         ubiquitous_symbol_tokens: &HashSet<String>,
     ) -> bool {
-        if is_test_scip_symbol(file_path, symbol) && !self.allow_test_symbols {
-            if self.code_shaped_cores.is_empty() {
-                return false;
-            }
-            let disp_lower = crate::util::lower_token(display_name);
-            let fp_lower = crate::util::lower_token(&file_path.trim().replace('\\', "/"));
-            let fp_fname = fp_lower.rsplit('/').next().unwrap_or(fp_lower.as_str());
-            let sym_clean = crate::util::lower_token(
-                strip_scip_symbol_prefix(symbol).trim_end_matches(['.', '#', '(', ')']),
-            );
-            let direct_code_match = self.code_shaped_cores.iter().any(|core| {
-                let clean_core = core.trim_end_matches(['.', '#', '(', ')']);
-                clean_core.chars().count() >= 4
-                    && clean_core.chars().any(|ch| ch.is_ascii_alphabetic())
-                    && (disp_lower == clean_core
-                        || fp_fname == clean_core
-                        || ends_with_path_segment(&fp_lower, clean_core)
-                        || sym_clean == clean_core)
-            });
-            if !direct_code_match {
-                return false;
-            }
+        if !self.passes_test_symbol_guard(file_path, symbol, display_name) {
+            return false;
         }
         if self.is_multiword_non_code_prose || self.is_mixed_long_prompt {
             let exact_disp_match = crate::util::lower_token(display_name)

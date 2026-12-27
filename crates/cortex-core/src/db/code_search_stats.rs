@@ -37,6 +37,7 @@ pub(crate) struct WorkspacePathStats {
     pub(crate) symbol_df_ready: bool,
     pub(crate) has_fts: bool,
     pub(crate) exceeds_small_cap: bool,
+    pub(crate) indexed_commit_sha: Option<String>,
 }
 
 /// Loose index skip-scan over PK `(namespace, file_path, symbol)` for `strictly_local` egress
@@ -224,6 +225,40 @@ fn compute_ubiquitous_symbol_tokens(
     Ok(ubiquitous)
 }
 
+/// Load the trimmed `scip_meta.commit_sha` for `namespace` via a cached primary-key lookup.
+/// Propagates SQLite deadline interrupts and transient lock contention so timed-out queries
+/// never poison cached stats, while failing open to `Ok(None)` when the row, `scip_meta` table,
+/// or `namespace` column is absent.
+pub(super) fn load_indexed_commit_sha_fail_open(
+    conn: &Connection,
+    namespace: &str,
+) -> rusqlite::Result<Option<String>> {
+    let query_res = (|| -> rusqlite::Result<Option<Option<String>>> {
+        let mut stmt = conn.prepare_cached("SELECT commit_sha FROM scip_meta WHERE namespace = ?1")?;
+        let mut rows = stmt.query_map(params![namespace], |row| row.get::<_, Option<String>>(0))?;
+        match rows.next() {
+            Some(res) => Ok(Some(res?)),
+            None => Ok(None),
+        }
+    })();
+    match query_res {
+        Ok(Some(Some(raw))) => {
+            let trimmed = raw.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+        Ok(Some(None)) | Ok(None) => Ok(None),
+        Err(err) if is_sqlite_interrupted_or_busy(&err) => Err(err),
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("no such table") || msg.contains("no such column") {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 /// Scan only egress-allowed distinct indexed file paths (`O(F log R)` loose index skip-scan)
 /// without running the full definition `display_name` DF scan. Small workspaces below
 /// `MIN_SYMBOL_DF_DEF_FILES` are already complete (`symbol_df_ready == true`).
@@ -281,6 +316,7 @@ pub(crate) fn compute_workspace_path_index_only(
             |row| row.get(0),
         )?
     };
+    let indexed_commit_sha = load_indexed_commit_sha_fail_open(conn, namespace)?;
     Ok(WorkspacePathStats {
         ubiquitous_path_tokens,
         ubiquitous_symbol_tokens: HashSet::new(),
@@ -289,6 +325,7 @@ pub(crate) fn compute_workspace_path_index_only(
         symbol_df_ready: total < MIN_SYMBOL_DF_DEF_FILES,
         has_fts,
         exceeds_small_cap,
+        indexed_commit_sha,
     })
 }
 
@@ -529,6 +566,7 @@ fn complete_stats_from_optional_partial(
             symbol_df_ready: true,
             has_fts: partial.has_fts,
             exceeds_small_cap: partial.exceeds_small_cap,
+            indexed_commit_sha: partial.indexed_commit_sha.clone(),
         }))
     } else {
         Ok(Arc::new(compute_workspace_path_stats(
@@ -1210,5 +1248,64 @@ mod tests {
             dedup_15.ubiquitous_symbol_tokens.contains("dup"),
             "15th distinct symbol containing `dup` should cross the ubiquitous threshold"
         );
+    }
+
+    #[test]
+    fn indexed_commit_sha_loads_fails_open_on_legacy_schema_and_propagates_interrupt() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("code pool");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ws:meta-sha-test";
+
+        // Missing scip_meta row fails open to None.
+        let before = compute_workspace_path_index_only(&conn, ns, "cloud_llm").expect("before");
+        assert_eq!(before.indexed_commit_sha, None);
+
+        // Populated scip_meta row is cached in path-only stats and preserved across partial upgrade.
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        crate::db::code_search_store::upsert_scip_meta_for_namespace(
+            &conn,
+            ns,
+            "0.4.0",
+            sha,
+            "2026-12-27T00:00:00Z",
+        )
+        .expect("upsert meta");
+        let partial = Arc::new(
+            compute_workspace_path_index_only(&conn, ns, "cloud_llm").expect("partial with meta"),
+        );
+        assert_eq!(partial.indexed_commit_sha.as_deref(), Some(sha));
+        let upgraded = complete_stats_from_optional_partial(&conn, ns, "cloud_llm", Some(partial))
+            .expect("upgrade partial");
+        assert_eq!(upgraded.indexed_commit_sha.as_deref(), Some(sha));
+
+        // Legacy DB missing scip_meta table fails open to Ok(None).
+        let raw_no_table = Connection::open_in_memory().expect("raw mem");
+        assert_eq!(
+            load_indexed_commit_sha_fail_open(&raw_no_table, ns).expect("no table fail open"),
+            None
+        );
+
+        // Legacy singleton scip_meta lacking `namespace` column fails open without cross-ns leak.
+        raw_no_table
+            .execute_batch(
+                "CREATE TABLE scip_meta (id INTEGER PRIMARY KEY, commit_sha TEXT);
+                 INSERT INTO scip_meta (id, commit_sha) VALUES (1, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');",
+            )
+            .expect("create legacy scip_meta");
+        assert_eq!(
+            load_indexed_commit_sha_fail_open(&raw_no_table, ns).expect("no column fail open"),
+            None
+        );
+
+        // Expired deadline guard triggers SQLITE_INTERRUPT which must propagate, never poison None.
+        let expired = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        let _guard = SqliteDeadlineGuard::install(&conn, Some(expired));
+        // Force enough VM steps via recursive query or direct progress handler trigger; verify
+        // explicit interrupt error classification does not get swallowed into Ok(None).
+        conn.progress_handler(1, Some(|| true));
+        let err = load_indexed_commit_sha_fail_open(&conn, ns)
+            .expect_err("interrupted scip_meta lookup must return Err");
+        assert!(is_sqlite_interrupted_or_busy(&err));
+        conn.progress_handler(0, None::<fn() -> bool>);
     }
 }
