@@ -81,6 +81,8 @@ fn base_config(ws: &Path, egress: &str) -> AdrHealthConfig {
         churn_min_age_days: DEFAULT_CHURN_MIN_AGE_DAYS,
         churn_commit_threshold: DEFAULT_CHURN_COMMIT_THRESHOLD,
         max_git_log_commits: DEFAULT_MAX_GIT_LOG_COMMITS,
+        vanilla: false,
+        adr_dir_override: None,
     }
 }
 
@@ -2880,7 +2882,7 @@ fn scip_lookup_cache_propagates_interrupt_without_caching_false_and_aborts_adr_h
     cfg.code_db_path = Some(code_db.clone());
     cfg.strict = true;
     let ws_ctx =
-        super::workspace_files::collect_workspace_context(&ws, cfg.expected_euid, false)
+        super::workspace_files::collect_workspace_context(&ws, cfg.expected_euid, false, None, false)
             .expect("ws ctx");
     let parsed_md = parse_markdown_adr(&adr_md).expect("parse adr");
     let parsed_adrs = vec![ParsedLocalAdr {

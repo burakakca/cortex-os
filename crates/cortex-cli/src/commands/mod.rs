@@ -8,6 +8,7 @@ pub mod adr_cmd;
 pub mod adr_conflict_cmd;
 mod adr_conflict_rbac;
 pub mod adr_health_cmd;
+pub mod adr_import;
 pub mod adr_new;
 pub mod adr_new_id;
 pub mod adr_registry_cmd;

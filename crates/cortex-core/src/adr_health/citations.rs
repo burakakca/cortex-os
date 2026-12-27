@@ -119,6 +119,35 @@ pub(crate) fn extract_decision_lines(body: &str) -> Vec<&str> {
     out
 }
 
+/// Extract all non-fence, non-table lines across an entire ADR Markdown body (used in vanilla mode).
+pub(crate) fn extract_all_body_non_fenced_lines(body: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut open_fence: Option<(u8, usize)> = None;
+
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if let Some((ch, len)) = fence_marker(trimmed) {
+            match open_fence {
+                None => open_fence = Some((ch, len)),
+                Some((open_ch, open_len))
+                    if open_ch == ch
+                        && len >= open_len
+                        && trimmed[len..].trim().is_empty() =>
+                {
+                    open_fence = None;
+                }
+                Some(_) => {}
+            }
+            continue;
+        }
+        if open_fence.is_some() || trimmed.is_empty() || is_markdown_table_or_rule(trimmed) {
+            continue;
+        }
+        out.push(raw_line);
+    }
+    out
+}
+
 /// Invoke `f` for every closed inline backtick code span on `line`.
 pub(crate) fn for_each_inline_backtick_span<'a>(line: &'a str, mut f: impl FnMut(&'a str)) {
     let bytes = line.as_bytes();

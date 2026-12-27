@@ -189,7 +189,7 @@ pub fn is_pr_frontmatter_quarantine_md_path(rel_path: &str) -> bool {
     let Some(leaf) = segs.last() else {
         return false;
     };
-    if !leaf.to_ascii_lowercase().ends_with(".md") {
+    if !crate::adr_dir_scan::is_markdown_adr_extension(std::path::Path::new(leaf)) {
         return false;
     }
     (segs[0].eq_ignore_ascii_case("_cortex") && segs[1].eq_ignore_ascii_case("decisions"))

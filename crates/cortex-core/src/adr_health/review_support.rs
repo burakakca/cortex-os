@@ -286,7 +286,7 @@ pub fn evaluate_candidate_review_preview_with_excludes(
     let strictly_local = egress == "strictly_local";
     let mut preview = ReviewConflictPreview::default();
 
-    let Ok(ws_ctx) = collect_workspace_context(workspace, expected_euid, strictly_local) else {
+    let Ok(ws_ctx) = collect_workspace_context(workspace, expected_euid, strictly_local, None, false) else {
         preview.scip_blast_radius = ScipBlastRadiusSummary {
             status: ScipHealthStatus::Unreadable,
             detail: Some("workspace scan unavailable".to_string()),

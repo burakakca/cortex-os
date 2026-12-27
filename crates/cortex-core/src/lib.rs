@@ -37,6 +37,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adr_dir_scan;
 pub mod adr_frontmatter_lint;
 pub use adr_frontmatter_lint::{
     ADR_ERR_AMENDS_SUPERSEDES_CONFLICT, ADR_ERR_DEPENDS_ON_CYCLE,
@@ -51,15 +52,18 @@ pub mod adr_health;
 pub use adr_health::{
     AdrHealthConfig, AdrHealthError, AdrHealthFinding, AdrHealthReport, AdrHealthSeverity,
     AdrHealthSummary, CODE_ADR_BROAD_PATH_GLOBS, CODE_ADR_CONTESTED, CODE_ADR_DEPENDS_ON_CYCLE,
-    CODE_ADR_LIFECYCLE_INVALID, CODE_ADR_LIFECYCLE_UNPINNED, CODE_AXIOM_DUPLICATE_ID,
-    CODE_AXIOM_NEAR_DUPLICATE, CODE_AXIOM_UNIT_CONFLICT, DbSyncStatus, OpenRoOutcome,
-    ScipHealthStatus, evaluate_adr_health, open_sqlite_readonly_wal_safe,
+    CODE_ADR_LIFECYCLE_INVALID, CODE_ADR_LIFECYCLE_UNPINNED, CODE_ADR_VANILLA_BROKEN_RELATIVE_LINK,
+    CODE_ADR_VANILLA_DUPLICATE_PREFIX, CODE_ADR_VANILLA_INVALID_DATE,
+    CODE_ADR_VANILLA_STATUS_DRIFT, CODE_AXIOM_DUPLICATE_ID, CODE_AXIOM_NEAR_DUPLICATE,
+    CODE_AXIOM_UNIT_CONFLICT, DbSyncStatus, OpenRoOutcome, ScipHealthStatus, evaluate_adr_health,
+    open_sqlite_readonly_wal_safe,
 };
 pub mod adr_id;
 pub mod adr_lifecycle;
 pub mod adr_registry;
 pub mod adr_registry_local;
 pub use adr_registry_local::{LocalAdrLintContext, lint_local_adr_markdown};
+pub mod adr_vanilla;
 pub mod adr_verify;
 pub use adr_verify::{AdrStampDigestError, StampedAdrDenyReason, StampedAdrVerificationOutcome, StampedAdrVerifyContext, VerifiedAdrStamp, is_hex64 as is_adr_hex64_digest, resolve_adr_scope_path_globs, verify_adr_stamp_and_bound, verify_stamped_adr_policy_with_stamp, verify_stamped_adr_readonly};
 pub mod ast_synthesis;

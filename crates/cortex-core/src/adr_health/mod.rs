@@ -25,10 +25,15 @@ mod scip_probes;
 mod sqlite_ro;
 pub mod steelman_drift;
 pub(crate) mod unit_scan;
+mod vanilla;
 mod workspace_files;
 
 pub use glob_hygiene::CODE_ADR_BROAD_PATH_GLOBS;
 pub use sqlite_ro::{OpenRoOutcome, open_sqlite_readonly_wal_safe};
+pub use vanilla::{
+    CODE_ADR_VANILLA_BROKEN_RELATIVE_LINK, CODE_ADR_VANILLA_DUPLICATE_PREFIX,
+    CODE_ADR_VANILLA_INVALID_DATE, CODE_ADR_VANILLA_STATUS_DRIFT,
+};
 pub use workspace_files::{is_os_sandbox_eperm_io, is_os_sandbox_eperm_msg};
 
 use crate::adr_id::derive_canonical_adr_fallback_uid;
@@ -165,6 +170,10 @@ pub struct AdrEnforcementBadge {
     pub advisory_rules: Vec<String>,
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdrHealthSummary {
     pub docs_adr_present: bool,
@@ -196,6 +205,12 @@ pub struct AdrHealthSummary {
     pub scip_timeout_cause: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vanilla_mode: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub vanilla_adrs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_adr_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +238,8 @@ pub struct AdrHealthConfig {
     pub churn_min_age_days: i64,
     pub churn_commit_threshold: usize,
     pub max_git_log_commits: usize,
+    pub vanilla: bool,
+    pub adr_dir_override: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -418,64 +435,176 @@ fn emit_duplicate_uid_findings(
     }
 }
 
-/// Evaluate local ADR health and codebase-reality drift strictly read-only (`StatelessZeroDb`).
-pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, AdrHealthError> {
-    let egress = normalize_retrieval_egress(&config.effective_egress);
-    let strictly_local = egress == "strictly_local";
-    let ws_ctx = collect_workspace_context(&config.workspace, config.expected_euid, strictly_local)?;
+struct ParsedLocalBatch {
+    parsed_adrs: Vec<ParsedLocalAdr>,
+    uid_occurrences: BTreeMap<String, Vec<(String, bool)>>,
+    local_only_skipped_adrs: usize,
+    provisional_adrs: usize,
+}
 
-    let mut findings: Vec<AdrHealthFinding> = Vec::new();
-    let mut parsed_adrs: Vec<ParsedLocalAdr> = Vec::new();
-    let mut uid_occurrences: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
-    let mut local_only_skipped_adrs = 0usize;
-    let mut provisional_adrs = 0usize;
+fn push_read_failure_finding(
+    file: &workspace_files::RawAdrFile,
+    err: &AdrReadFailure,
+    strictly_local: bool,
+    findings: &mut Vec<AdrHealthFinding>,
+) {
+    let msg = match err {
+        AdrReadFailure::SizeLimitExceeded(sz) if strictly_local => {
+            format!("ADR_SIZE_LIMIT_EXCEEDED: file ({sz} B) exceeds {MAX_ADR_FILE_BYTES} B limit")
+        }
+        AdrReadFailure::SizeLimitExceeded(_) => {
+            "local ADR integrity check failed (codes: ADR_SIZE_LIMIT_EXCEEDED); details redacted under cloud_llm".to_string()
+        }
+        AdrReadFailure::InvalidUtf8OrNul(err_msg) if strictly_local => err_msg.clone(),
+        AdrReadFailure::InvalidUtf8OrNul(_) => {
+            "local ADR integrity check failed (codes: INVALID_ENCODING); details redacted under cloud_llm".to_string()
+        }
+    };
+    findings.push(AdrHealthFinding {
+        code: CODE_ADR_BROKEN_STAMP.to_string(),
+        severity: AdrHealthSeverity::Error,
+        uid: None,
+        related_uid: None,
+        path: strictly_local.then(|| file.rel_path.clone()),
+        message: msg,
+    });
+}
 
+struct ParsedLocalRecordInput<'a> {
+    file_idx: usize,
+    rel_path: &'a str,
+    parsed: crate::md_sync::ParsedAdrDocument,
+    lint_rep: &'a crate::adr_registry::AdrLintReport,
+    lint_err_codes: &'a [String],
+    strictly_local: bool,
+}
+
+fn record_parsed_local_adr(
+    input: ParsedLocalRecordInput<'_>,
+    batch: &mut ParsedLocalBatch,
+    findings: &mut Vec<AdrHealthFinding>,
+) {
+    let ParsedLocalRecordInput {
+        file_idx,
+        rel_path,
+        parsed,
+        lint_rep,
+        lint_err_codes,
+        strictly_local,
+    } = input;
+    let fm = parsed.frontmatter;
+    let effective_sensitivity = fm.sensitivity.unwrap_or(Sensitivity::LocalOnly);
+    let is_local_only = effective_sensitivity == Sensitivity::LocalOnly;
+    let uid = fm
+        .uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| derive_canonical_adr_fallback_uid(Path::new(rel_path)));
+    let path_globs = if !fm.path_globs.is_empty() {
+        fm.path_globs.clone()
+    } else {
+        parsed
+            .raw_frontmatter_yaml
+            .as_deref()
+            .map(extract_path_globs_from_text)
+            .unwrap_or_default()
+    };
+    let parsed_body = if parsed.body.is_empty() {
+        fm.title.clone().unwrap_or_else(|| uid.clone())
+    } else {
+        parsed.body
+    };
+    let title = fm
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| derive_fallback_title(&parsed_body, &uid));
+
+    if fm.epistemic_status != Some(EpistemicStatus::HumanVerified)
+        && fm.epistemic_status != Some(EpistemicStatus::Constitutional)
+    {
+        batch.provisional_adrs += 1;
+    }
+    if !strictly_local && is_local_only {
+        batch.local_only_skipped_adrs += 1;
+    }
+    let has_broken_stamp = !lint_rep.ok;
+    if has_broken_stamp {
+        let (out_uid, msg) = if !strictly_local && is_local_only {
+            (
+                None,
+                format!(
+                    "local ADR integrity check failed (codes: {}); details redacted under cloud_llm",
+                    lint_err_codes.join(", ")
+                ),
+            )
+        } else {
+            let details: Vec<String> = lint_rep
+                .findings
+                .iter()
+                .filter(|f| f.severity == AdrLintSeverity::Error)
+                .map(|f| format!("[{}] {}", f.code, f.message))
+                .collect();
+            (Some(uid.clone()), details.join("; "))
+        };
+        findings.push(AdrHealthFinding {
+            code: CODE_ADR_BROKEN_STAMP.to_string(),
+            severity: AdrHealthSeverity::Error,
+            uid: out_uid,
+            related_uid: None,
+            path: (strictly_local || !is_local_only).then(|| rel_path.to_string()),
+            message: msg,
+        });
+    }
+    batch
+        .uid_occurrences
+        .entry(uid.to_ascii_uppercase())
+        .or_default()
+        .push((rel_path.to_string(), is_local_only));
+    batch.parsed_adrs.push(ParsedLocalAdr {
+        raw_file_idx: Some(file_idx),
+        rel_path: rel_path.to_string(),
+        uid,
+        title,
+        parsed_body,
+        frontmatter: fm,
+        path_globs,
+        effective_sensitivity,
+        is_active_sealed: false,
+        is_retired: false,
+        has_broken_stamp,
+    });
+}
+
+fn parse_and_lint_local_adrs(
+    ws_ctx: &workspace_files::WorkspaceContext,
+    config: &AdrHealthConfig,
+    strictly_local: bool,
+    findings: &mut Vec<AdrHealthFinding>,
+) -> ParsedLocalBatch {
+    let mut batch = ParsedLocalBatch {
+        parsed_adrs: Vec::new(),
+        uid_occurrences: BTreeMap::new(),
+        local_only_skipped_adrs: 0,
+        provisional_adrs: 0,
+    };
     let lint_ctx = LocalAdrLintContext {
         maintainers: ws_ctx.maintainers.as_ref(),
         policy_lock: ws_ctx.policy_lock.as_ref(),
         now_iso: &config.now_iso,
     };
-
-    // 1. Parse and cryptographically lint every ADR file in `docs/adr/`.
     for (file_idx, file) in ws_ctx.adr_files.iter().enumerate() {
         let raw = match &file.content {
             Ok(s) => s,
-            Err(AdrReadFailure::SizeLimitExceeded(sz)) => {
-                let msg = if strictly_local {
-                    format!(
-                        "ADR_SIZE_LIMIT_EXCEEDED: file ({sz} B) exceeds {MAX_ADR_FILE_BYTES} B limit"
-                    )
-                } else {
-                    "local ADR integrity check failed (codes: ADR_SIZE_LIMIT_EXCEEDED); details redacted under cloud_llm".to_string()
-                };
-                findings.push(AdrHealthFinding {
-                    code: CODE_ADR_BROKEN_STAMP.to_string(),
-                    severity: AdrHealthSeverity::Error,
-                    uid: None,
-                    related_uid: None,
-                    path: strictly_local.then(|| file.rel_path.clone()),
-                    message: msg,
-                });
-                continue;
-            }
-            Err(AdrReadFailure::InvalidUtf8OrNul(err_msg)) => {
-                let msg = if strictly_local {
-                    err_msg.clone()
-                } else {
-                    "local ADR integrity check failed (codes: INVALID_ENCODING); details redacted under cloud_llm".to_string()
-                };
-                findings.push(AdrHealthFinding {
-                    code: CODE_ADR_BROKEN_STAMP.to_string(),
-                    severity: AdrHealthSeverity::Error,
-                    uid: None,
-                    related_uid: None,
-                    path: strictly_local.then(|| file.rel_path.clone()),
-                    message: msg,
-                });
+            Err(err) => {
+                push_read_failure_finding(file, err, strictly_local, findings);
                 continue;
             }
         };
-
         let (lint_rep, parsed_res) =
             lint_local_adr_markdown_with_parsed(raw, &file.rel_path, &lint_ctx);
         let lint_err_codes: Vec<String> = lint_rep
@@ -486,100 +615,20 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let has_broken_stamp = !lint_rep.ok;
-
         match parsed_res {
-            Ok(parsed) => {
-                let fm = parsed.frontmatter;
-                let effective_sensitivity = fm.sensitivity.unwrap_or(Sensitivity::LocalOnly);
-                let is_local_only = effective_sensitivity == Sensitivity::LocalOnly;
-                let uid = fm
-                    .uid
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| derive_canonical_adr_fallback_uid(Path::new(&file.rel_path)));
-                let path_globs = if !fm.path_globs.is_empty() {
-                    fm.path_globs.clone()
-                } else {
-                    parsed
-                        .raw_frontmatter_yaml
-                        .as_deref()
-                        .map(extract_path_globs_from_text)
-                        .unwrap_or_default()
-                };
-                let parsed_body = if parsed.body.is_empty() {
-                    fm.title.clone().unwrap_or_else(|| uid.clone())
-                } else {
-                    parsed.body
-                };
-                let title = fm
-                    .title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| derive_fallback_title(&parsed_body, &uid));
-
-                if fm.epistemic_status != Some(EpistemicStatus::HumanVerified)
-                    && fm.epistemic_status != Some(EpistemicStatus::Constitutional)
-                {
-                    provisional_adrs += 1;
-                }
-                if !strictly_local && is_local_only {
-                    local_only_skipped_adrs += 1;
-                }
-
-                if has_broken_stamp {
-                    let (out_uid, msg) = if !strictly_local && is_local_only {
-                        (
-                            None,
-                            format!(
-                                "local ADR integrity check failed (codes: {}); details redacted under cloud_llm",
-                                lint_err_codes.join(", ")
-                            ),
-                        )
-                    } else {
-                        let details: Vec<String> = lint_rep
-                            .findings
-                            .iter()
-                            .filter(|f| f.severity == AdrLintSeverity::Error)
-                            .map(|f| format!("[{}] {}", f.code, f.message))
-                            .collect();
-                        (Some(uid.clone()), details.join("; "))
-                    };
-                    findings.push(AdrHealthFinding {
-                        code: CODE_ADR_BROKEN_STAMP.to_string(),
-                        severity: AdrHealthSeverity::Error,
-                        uid: out_uid,
-                        related_uid: None,
-                        path: (strictly_local || !is_local_only).then(|| file.rel_path.clone()),
-                        message: msg,
-                    });
-                }
-
-                uid_occurrences
-                    .entry(uid.to_ascii_uppercase())
-                    .or_default()
-                    .push((file.rel_path.clone(), is_local_only));
-
-                parsed_adrs.push(ParsedLocalAdr {
-                    raw_file_idx: Some(file_idx),
-                    rel_path: file.rel_path.clone(),
-                    uid,
-                    title,
-                    parsed_body,
-                    frontmatter: fm,
-                    path_globs,
-                    effective_sensitivity,
-                    is_active_sealed: false,
-                    is_retired: false,
-                    has_broken_stamp,
-                });
-            }
+            Ok(parsed) => record_parsed_local_adr(
+                ParsedLocalRecordInput {
+                    file_idx,
+                    rel_path: &file.rel_path,
+                    parsed,
+                    lint_rep: &lint_rep,
+                    lint_err_codes: &lint_err_codes,
+                    strictly_local,
+                },
+                &mut batch,
+                findings,
+            ),
             Err(parse_err) => {
-                // Unknown sensitivity on parse failure: redact under cloud_llm.
                 let msg = if strictly_local {
                     format!("INVALID_FRONTMATTER: {parse_err}")
                 } else {
@@ -603,8 +652,33 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
             }
         }
     }
+    batch
+}
 
-    // 2. `ADR_DUPLICATE_UID` across `docs/adr/`.
+/// Evaluate local ADR health and codebase-reality drift strictly read-only (`StatelessZeroDb`).
+pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, AdrHealthError> {
+    let egress = normalize_retrieval_egress(&config.effective_egress);
+    let strictly_local = egress == "strictly_local";
+    let ws_ctx = collect_workspace_context(
+        &config.workspace,
+        config.expected_euid,
+        strictly_local,
+        config.adr_dir_override.as_deref(),
+        config.vanilla,
+    )?;
+    if config.vanilla {
+        return vanilla::evaluate_adr_health_vanilla(&ws_ctx, config, strictly_local);
+    }
+
+    let mut findings: Vec<AdrHealthFinding> = Vec::new();
+    let ParsedLocalBatch {
+        mut parsed_adrs,
+        uid_occurrences,
+        local_only_skipped_adrs,
+        provisional_adrs,
+    } = parse_and_lint_local_adrs(&ws_ctx, config, strictly_local, &mut findings);
+
+    // 2. `ADR_DUPLICATE_UID` across scanned ADR directory.
     emit_duplicate_uid_findings(&uid_occurrences, strictly_local, &mut findings);
 
     // 3. Collect superseded UIDs declared by valid sealed on-disk ADRs.
@@ -737,6 +811,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
     Ok(assemble_adr_health_report(
         config.strict,
         &ws_ctx,
+        config.adr_dir_override.is_some(),
         active_sealed_adrs,
         provisional_adrs,
         superseded_or_deprecated_adrs,
@@ -755,6 +830,7 @@ pub fn evaluate_adr_health(config: &AdrHealthConfig) -> Result<AdrHealthReport, 
 fn assemble_adr_health_report(
     strict: bool,
     ws_ctx: &workspace_files::WorkspaceContext,
+    has_dir_override: bool,
     active_sealed_adrs: usize,
     provisional_adrs: usize,
     superseded_or_deprecated_adrs: usize,
@@ -830,6 +906,9 @@ fn assemble_adr_health_report(
             scip_timed_out: scip_outcome.scip_timed_out,
             scip_timeout_cause: scip_outcome.scip_timeout_cause,
             db_detail: (!db_detail_parts.is_empty()).then(|| db_detail_parts.join("; ")),
+            vanilla_mode: false,
+            vanilla_adrs: 0,
+            resolved_adr_dir: has_dir_override.then(|| ws_ctx.resolved_adr_dir.clone()).flatten(),
         },
         findings,
         enforcement_badges,

@@ -4,6 +4,10 @@
 
 use super::AdrHealthError;
 use super::workspace_files::is_os_sandbox_eperm_io;
+use crate::adr_dir_scan::{
+    AdrDirScanError, AdrFileReadFailure, resolve_adr_dir_nofollow,
+    scan_adr_dir_recursive_nofollow,
+};
 use crate::adr_id::{
     MAX_ADR_SCAN_DEPTH, MAX_ADR_SCAN_ENTRIES, extract_leading_dated_adr_uid_from_stem,
 };
@@ -39,10 +43,6 @@ fn is_index_or_readme_name(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.eq_ignore_ascii_case("readme.md") || n.eq_ignore_ascii_case("index.md"))
-}
-
-fn is_plain_index_or_readme(path: &Path, raw: &str) -> bool {
-    is_index_or_readme_name(path) && !raw.trim_start_matches('\u{feff}').starts_with("---")
 }
 
 fn verify_subdir_chain_nofollow(
@@ -164,101 +164,45 @@ fn read_local_adr_file_nofollow(
     }
 }
 
-pub(crate) fn scan_docs_adr_files_nofollow(
-    canon_ws_root: &Path,
-    expected_euid: u32,
-) -> Result<(bool, Vec<RawAdrFile>), AdrHealthError> {
-    let Some(docs_adr) =
-        verify_subdir_chain_nofollow(canon_ws_root, &["docs", "adr"], expected_euid)?
-    else {
-        return Ok((false, Vec::new()));
-    };
-    let mut files = Vec::new();
-    let mut scanned_entries = 0usize;
-    let mut stack: Vec<(PathBuf, usize)> = vec![(docs_adr, 0)];
-
-    while let Some((dir, depth)) = stack.pop() {
-        let rd = fs::read_dir(&dir).map_err(|e| {
-            AdrHealthError::UsageOrLimit(format!("failed reading `{}`: {e}", dir.display()))
-        })?;
-        let mut children = Vec::new();
-        for ent_res in rd {
-            let ent = ent_res.map_err(|e| {
-                AdrHealthError::UsageOrLimit(format!(
-                    "failed reading dir entry in `{}`: {e}",
-                    dir.display()
-                ))
-            })?;
-            children.push(ent.path());
-        }
-        children.sort();
-
-        for path in children {
-            let meta = fs::symlink_metadata(&path).map_err(|e| {
-                if e.raw_os_error() == Some(libc::ELOOP) {
-                    AdrHealthError::Tamper(format!(
-                        "POLICY_TAMPER_DETECTED: symlink loop at `{}`",
-                        path.display()
-                    ))
-                } else {
-                    AdrHealthError::UsageOrLimit(format!("failed lstat `{}`: {e}", path.display()))
-                }
-            })?;
-            if meta.file_type().is_symlink() {
-                return Err(AdrHealthError::Tamper(format!(
-                    "POLICY_TAMPER_DETECTED: refusing symlink `{}` inside `docs/adr`",
-                    path.display()
-                )));
-            }
-            if meta.uid() != expected_euid {
-                return Err(AdrHealthError::Tamper(format!(
-                    "POLICY_TAMPER_DETECTED: EUID mismatch on `{}` (expected {expected_euid}, got {})",
-                    path.display(),
-                    meta.uid()
-                )));
-            }
-            if meta.is_dir() {
-                if depth >= MAX_ADR_SCAN_DEPTH {
-                    return Err(AdrHealthError::UsageOrLimit(format!(
-                        "ADR scan depth exceeded limit ({MAX_ADR_SCAN_DEPTH}) at `{}`",
-                        path.display()
-                    )));
-                }
-                stack.push((path, depth + 1));
-                continue;
-            }
-            if !meta.file_type().is_file() {
-                return Err(AdrHealthError::Tamper(format!(
-                    "POLICY_TAMPER_DETECTED: refusing non-regular entry `{}` inside `docs/adr`",
-                    path.display()
-                )));
-            }
-            scanned_entries += 1;
-            if scanned_entries > MAX_ADR_SCAN_ENTRIES {
-                return Err(AdrHealthError::UsageOrLimit(format!(
-                    "ADR scan entry count exceeded limit ({MAX_ADR_SCAN_ENTRIES})"
-                )));
-            }
-            if !is_markdown_file(&path) {
-                continue;
-            }
-            let rel_path = path
-                .strip_prefix(canon_ws_root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let content = read_local_adr_file_nofollow(&path, expected_euid)?;
-            if let Ok(ref raw) = content
-                && is_plain_index_or_readme(&path, raw)
-            {
-                continue;
-            }
-            files.push(RawAdrFile { rel_path, content });
-        }
+fn map_scan_err(err: AdrDirScanError) -> AdrHealthError {
+    match err {
+        AdrDirScanError::Tamper(msg) => AdrHealthError::Tamper(msg),
+        AdrDirScanError::NotFound(msg)
+        | AdrDirScanError::UsageOrLimit(msg)
+        | AdrDirScanError::SandboxRestricted(msg) => AdrHealthError::UsageOrLimit(msg),
     }
+}
 
-    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    Ok((true, files))
+pub(crate) fn scan_target_adr_files_nofollow(
+    canon_ws_root: &Path,
+    dir_override: Option<&Path>,
+    allow_auto_discovery: bool,
+    expected_euid: u32,
+) -> Result<(Option<String>, Vec<RawAdrFile>), AdrHealthError> {
+    let Some(resolved) =
+        resolve_adr_dir_nofollow(canon_ws_root, dir_override, allow_auto_discovery, expected_euid)
+            .map_err(map_scan_err)?
+    else {
+        return Ok((None, Vec::new()));
+    };
+    let scanned = scan_adr_dir_recursive_nofollow(canon_ws_root, &resolved, expected_euid, true)
+        .map_err(map_scan_err)?;
+    let files = scanned
+        .into_iter()
+        .map(|f| RawAdrFile {
+            rel_path: f.rel_path,
+            content: match f.content {
+                Ok(raw) => Ok(raw),
+                Err(AdrFileReadFailure::SizeLimitExceeded(sz)) => {
+                    Err(AdrReadFailure::SizeLimitExceeded(sz))
+                }
+                Err(AdrFileReadFailure::InvalidUtf8OrNul(msg)) => {
+                    Err(AdrReadFailure::InvalidUtf8OrNul(msg))
+                }
+            },
+        })
+        .collect();
+    Ok((Some(resolved.rel_dir), files))
 }
 
 #[derive(Default)]

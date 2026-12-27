@@ -1423,11 +1423,7 @@ pub fn sync_markdown_dir_readonly_with_audit_and_home(
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             continue;
         }
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-        {
+        if crate::adr_dir_scan::is_markdown_adr_extension(&path) {
             md_paths.push(path);
         }
     }
@@ -1675,15 +1671,8 @@ pub fn stamp_staged_adr_files(
         Some(list) if !list.is_empty() => list.to_vec(),
         _ => staged
             .iter()
-            .filter(|p| {
-                Path::new(p)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-                    && (p.starts_with("_cortex/")
-                        || p.starts_with("docs/adr/")
-                        || p.starts_with("adr/"))
-            })
+            .filter(|p| crate::adr_dir_scan::is_staged_adr_candidate_path(p))
+            .filter(|p| !crate::adr_dir_scan::is_staged_boilerplate_blob(repo_root, p))
             .cloned()
             .collect(),
     };
@@ -1730,7 +1719,11 @@ pub fn stamp_staged_adr_files(
         let stamp_hex = compute_adr_body_blake3(&raw_md);
         let stamped_content = inject_stamp_into_markdown(&raw_md, &stamp_hex, now_iso);
 
-        let tmp_path = abs_path.with_extension(format!("md.stamp.tmp.{}", std::process::id()));
+        let leaf = abs_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("adr.md");
+        let tmp_path = abs_path.with_file_name(format!(".{leaf}.stamp.tmp.{}", std::process::id()));
         {
             let mut opts = OpenOptions::new();
             opts.write(true)

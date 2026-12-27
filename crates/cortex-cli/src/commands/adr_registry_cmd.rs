@@ -7,6 +7,11 @@
 use super::common::resolve_workspace_or_cwd;
 use crate::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
 use crate::serve::monotonic_iso8601_utc;
+use cortex_core::adr_dir_scan::{
+    AdrDirScanError, ResolvedAdrDir, canonicalize_workspace_root_nofollow,
+    is_markdown_adr_extension, is_skippable_non_adr_boilerplate, resolve_adr_dir_nofollow,
+    scan_adr_dir_recursive_nofollow,
+};
 use cortex_core::adr_registry::{
     AdrLintReport, AdrLintSeverity, AdrLockEntry, AdrLockfile, AdrRegistryError,
     MAX_ADR_FILE_BYTES, audit_adr_lockfile_nofollow, decode_adr_utf8_bounded, lint_adr_markdown,
@@ -102,20 +107,14 @@ pub(crate) fn collect_md_recursive_nofollow(
     }
     items.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for (path, is_dir, is_file, name) in items {
+    for (path, is_dir, is_file, _name) in items {
         if is_dir {
             collect_md_recursive_nofollow(base_dir, &path, skip_plain_readme, out)?;
-        } else if is_file
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-        {
+        } else if is_file && is_markdown_adr_extension(&path) {
             if skip_plain_readme
-                && name.eq_ignore_ascii_case("readme.md")
                 && let Ok(bytes) = read_adr_bytes_nofollow(&path, MAX_ADR_FILE_BYTES)
                 && let Ok(txt) = String::from_utf8(bytes)
-                && !txt.trim_start_matches('\u{feff}').starts_with("---")
+                && is_skippable_non_adr_boilerplate(&path, &txt)
             {
                 continue;
             }
@@ -603,92 +602,162 @@ fn attach_depends_on_cycle_findings(
     }
 }
 
-pub fn run_adr_lint_impl(target: PathBuf, emit_json: bool) -> ExitCode {
-    let res = (|| -> Result<Vec<AdrLintReport>, AdrRegistryError> {
-        let sym = match fs::symlink_metadata(&target) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(AdrRegistryError::NotFound(format!(
-                    "ADR lint target not found: {}",
-                    target.display()
-                )));
-            }
-            Err(e) => return Err(AdrRegistryError::Usage(e.to_string())),
-        };
-        if sym.file_type().is_symlink() {
-            return Err(AdrRegistryError::Tamper(format!(
-                "refusing symlinked ADR target `{}`",
+fn map_lint_dir_scan_err(err: AdrDirScanError) -> AdrRegistryError {
+    match err {
+        AdrDirScanError::Tamper(msg) => AdrRegistryError::Tamper(msg),
+        AdrDirScanError::NotFound(msg) => AdrRegistryError::NotFound(msg),
+        AdrDirScanError::UsageOrLimit(msg) | AdrDirScanError::SandboxRestricted(msg) => {
+            AdrRegistryError::Usage(msg)
+        }
+    }
+}
+
+fn collect_adr_lint_targets(
+    path: Option<PathBuf>,
+    dir: Option<PathBuf>,
+) -> Result<(Vec<(String, PathBuf)>, bool), AdrRegistryError> {
+    let euid = crate::ipc::current_euid();
+    if dir.is_some() || path.is_none() {
+        let cwd = std::env::current_dir()
+            .map_err(|e| AdrRegistryError::Usage(format!("failed reading cwd: {e}")))?;
+        let canon_cwd =
+            canonicalize_workspace_root_nofollow(&cwd).map_err(map_lint_dir_scan_err)?;
+        let allow_auto = dir.is_none();
+        let resolved = resolve_adr_dir_nofollow(&canon_cwd, dir.as_deref(), allow_auto, euid)
+            .map_err(map_lint_dir_scan_err)?
+            .ok_or_else(|| {
+                AdrRegistryError::NotFound(match dir {
+                    Some(ref d) => format!("ADR lint directory not found: {}", d.display()),
+                    None => "ADR lint target not found: docs/adr (or conventional ADR directories)"
+                        .to_string(),
+                })
+            })?;
+        let scanned = scan_adr_dir_recursive_nofollow(&canon_cwd, &resolved, euid, true)
+            .map_err(map_lint_dir_scan_err)?;
+        let files = scanned
+            .into_iter()
+            .map(|f| (f.dir_rel_path, f.abs_path))
+            .collect();
+        return Ok((files, false));
+    }
+
+    let target = path.expect("path is Some");
+    let sym = match fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AdrRegistryError::NotFound(format!(
+                "ADR lint target not found: {}",
                 target.display()
             )));
         }
-        let mut files = Vec::new();
-        if sym.is_dir() {
-            collect_md_recursive_nofollow(&target, &target, false, &mut files)?;
-        } else if sym.is_file() {
-            files.push((target.display().to_string(), target.clone()));
-        } else {
-            return Err(AdrRegistryError::Tamper(format!("`{}` is not a regular file/dir", target.display())));
-        }
-        let now_iso = crate::serve::monotonic_iso8601_utc();
-        let mut ws_gov_cache: std::collections::HashMap<PathBuf, LocalWorkspaceLintGovernance> =
-            std::collections::HashMap::new();
-        let mut reports = Vec::with_capacity(files.len());
-        let mut report_uids: Vec<Option<String>> = Vec::with_capacity(files.len());
-        let mut parsed_graph: std::collections::BTreeMap<String, (String, String, Vec<String>)> =
-            std::collections::BTreeMap::new();
-        let mut single_local_ws: Option<PathBuf> = None;
-        let single_file_mode = files.len() == 1 && !sym.is_dir();
-        for (hint, p) in files {
-            let bytes = read_adr_bytes_nofollow(&p, MAX_ADR_FILE_BYTES)?;
-            let raw = decode_adr_utf8_bounded(bytes, &hint)?;
-            let mut file_uid: Option<String> = None;
-            if let Ok(parsed) = cortex_core::parse_markdown_adr(&raw) {
-                let uid = parsed
-                    .frontmatter
-                    .uid
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| cortex_core::derive_canonical_adr_fallback_uid(&p));
-                file_uid = Some(uid.clone());
-                parsed_graph.insert(
-                    uid.to_ascii_uppercase(),
-                    (uid, hint.clone(), parsed.frontmatter.depends_on),
-                );
-            }
-            report_uids.push(file_uid);
-            if let Some(ws_root) = resolve_local_docs_adr_workspace_root(&p)? {
-                if single_file_mode {
-                    single_local_ws = Some(ws_root.clone());
-                }
-                if !ws_gov_cache.contains_key(&ws_root) {
-                    let gov = load_local_workspace_lint_governance(&ws_root)?;
-                    ws_gov_cache.insert(ws_root.clone(), gov);
-                }
-                let gov = &ws_gov_cache[&ws_root];
-                let ctx = cortex_core::LocalAdrLintContext {
-                    maintainers: gov.maintainers.as_ref(),
-                    policy_lock: gov.policy_lock.as_ref(),
-                    now_iso: &now_iso,
-                };
-                reports.push(cortex_core::lint_local_adr_markdown(&raw, &hint, &ctx));
-            } else {
-                reports.push(lint_adr_markdown(&raw, &hint));
-            }
-        }
-        if let Some(ws_root) = single_local_ws {
-            overlay_workspace_depends_on_siblings(&ws_root, &mut parsed_graph)?;
-        }
-        let single_uid = if single_file_mode {
-            report_uids.first().and_then(|u| u.as_deref())
-        } else {
-            None
+        Err(e) => return Err(AdrRegistryError::Usage(e.to_string())),
+    };
+    if sym.file_type().is_symlink() {
+        return Err(AdrRegistryError::Tamper(format!(
+            "refusing symlinked ADR target `{}`",
+            target.display()
+        )));
+    }
+    if sym.is_dir() {
+        let canon_dir =
+            canonicalize_workspace_root_nofollow(&target).map_err(map_lint_dir_scan_err)?;
+        let resolved = ResolvedAdrDir {
+            abs_dir: canon_dir.clone(),
+            rel_dir: target.display().to_string(),
+            is_canonical_docs_adr: false,
         };
-        attach_depends_on_cycle_findings(&parsed_graph, &report_uids, single_uid, &mut reports);
-        Ok(reports)
-    })();
+        let scanned = scan_adr_dir_recursive_nofollow(&canon_dir, &resolved, euid, true)
+            .map_err(map_lint_dir_scan_err)?;
+        let files = scanned
+            .into_iter()
+            .map(|f| (f.dir_rel_path, f.abs_path))
+            .collect();
+        Ok((files, false))
+    } else if sym.is_file() {
+        Ok((vec![(target.display().to_string(), target)], true))
+    } else {
+        Err(AdrRegistryError::Tamper(format!(
+            "`{}` is not a regular file/dir",
+            target.display()
+        )))
+    }
+}
 
+fn lint_collected_adr_files(
+    files: Vec<(String, PathBuf)>,
+    single_file_mode: bool,
+) -> Result<Vec<AdrLintReport>, AdrRegistryError> {
+    let now_iso = crate::serve::monotonic_iso8601_utc();
+    let mut ws_gov_cache: std::collections::HashMap<PathBuf, LocalWorkspaceLintGovernance> =
+        std::collections::HashMap::new();
+    let mut reports = Vec::with_capacity(files.len());
+    let mut report_uids: Vec<Option<String>> = Vec::with_capacity(files.len());
+    let mut parsed_graph: std::collections::BTreeMap<String, (String, String, Vec<String>)> =
+        std::collections::BTreeMap::new();
+    let mut single_local_ws: Option<PathBuf> = None;
+
+    for (hint, p) in files {
+        let bytes = read_adr_bytes_nofollow(&p, MAX_ADR_FILE_BYTES)?;
+        let raw = decode_adr_utf8_bounded(bytes, &hint)?;
+        let mut file_uid: Option<String> = None;
+        if let Ok(parsed) = cortex_core::parse_markdown_adr(&raw) {
+            let uid = parsed
+                .frontmatter
+                .uid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| cortex_core::derive_canonical_adr_fallback_uid(&p));
+            file_uid = Some(uid.clone());
+            parsed_graph.insert(
+                uid.to_ascii_uppercase(),
+                (uid, hint.clone(), parsed.frontmatter.depends_on),
+            );
+        }
+        report_uids.push(file_uid);
+        if let Some(ws_root) = resolve_local_docs_adr_workspace_root(&p)? {
+            if single_file_mode {
+                single_local_ws = Some(ws_root.clone());
+            }
+            if !ws_gov_cache.contains_key(&ws_root) {
+                let gov = load_local_workspace_lint_governance(&ws_root)?;
+                ws_gov_cache.insert(ws_root.clone(), gov);
+            }
+            let gov = &ws_gov_cache[&ws_root];
+            let ctx = cortex_core::LocalAdrLintContext {
+                maintainers: gov.maintainers.as_ref(),
+                policy_lock: gov.policy_lock.as_ref(),
+                now_iso: &now_iso,
+            };
+            reports.push(cortex_core::lint_local_adr_markdown(&raw, &hint, &ctx));
+        } else {
+            reports.push(lint_adr_markdown(&raw, &hint));
+        }
+    }
+    if let Some(ws_root) = single_local_ws {
+        overlay_workspace_depends_on_siblings(&ws_root, &mut parsed_graph)?;
+    }
+    let single_uid = if single_file_mode {
+        report_uids.first().and_then(|u| u.as_deref())
+    } else {
+        None
+    };
+    attach_depends_on_cycle_findings(&parsed_graph, &report_uids, single_uid, &mut reports);
+    Ok(reports)
+}
+
+pub fn run_adr_lint_impl(target: PathBuf, emit_json: bool) -> ExitCode {
+    run_adr_lint_cli(Some(target), None, emit_json)
+}
+
+pub fn run_adr_lint_cli(
+    path: Option<PathBuf>,
+    dir: Option<PathBuf>,
+    emit_json: bool,
+) -> ExitCode {
+    let res = collect_adr_lint_targets(path, dir)
+        .and_then(|(files, single)| lint_collected_adr_files(files, single));
     match res {
         Ok(reports) => {
             let (error_count, warning_count, formatted_lines) = format_adr_lint_findings(&reports);

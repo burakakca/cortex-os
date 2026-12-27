@@ -362,6 +362,65 @@ fn adr0022_recursive_clap_dfs_parity_anti_infer_anti_alias_and_flag_polarity() {
         ));
     }
 
+    // `ADR-20261227-84F0B9`: `adr import` is strictly `MutatingForbidden` with zero aliases, and
+    // `--vanilla` / `--dir` on `adr health`, `adr site`, and `adr lint` are excluded from
+    // `READ_ONLY_SAFE_SPECS` (fail-closed `H12` boundary in agent shells).
+    assert!(mut_set.contains(&vec!["adr".to_string(), "import".to_string()]));
+    let adr_import_node =
+        find_clap_node(&root, &["adr", "import"]).expect("missing Clap node for `adr import`");
+    assert!(adr_import_node.get_all_aliases().next().is_none());
+    for arg in adr_import_node.get_arguments() {
+        assert!(
+            arg.get_all_aliases().is_none_or(|a| a.is_empty()),
+            "`adr import` arg `{}` must not declare aliases",
+            arg.get_id()
+        );
+    }
+    for (sub_path, flag_names) in [
+        (&["adr", "health"][..], &["vanilla", "dir"][..]),
+        (&["adr", "site"][..], &["vanilla", "dir"][..]),
+        (&["adr", "lint"][..], &["dir"][..]),
+    ] {
+        let node = find_clap_node(&root, sub_path)
+            .unwrap_or_else(|| panic!("missing Clap node for {sub_path:?}"));
+        for &flag_name in flag_names {
+            let arg = node
+                .get_arguments()
+                .find(|a| a.get_long() == Some(flag_name))
+                .unwrap_or_else(|| panic!("missing `--{flag_name}` on {sub_path:?}"));
+            assert!(
+                arg.get_all_aliases().is_none_or(|a| a.is_empty()),
+                "`--{flag_name}` on {sub_path:?} must not declare aliases"
+            );
+        }
+    }
+    assert!(matches!(
+        classify_cortex_cli_tokens(&["adr", "import", "--sensitivity", "shareable"]),
+        CortexCliClass::MutatingForbidden(_)
+    ));
+    assert!(matches!(
+        classify_cortex_cli_tokens(&["adr", "site", "--vanilla"]),
+        CortexCliClass::MutatingForbidden(_)
+    ));
+    for h12_denied in [
+        &["adr", "health", "--vanilla"][..],
+        &["adr", "health", "--dir", "docs/decisions"][..],
+        &["adr", "lint", "--dir", "docs/decisions"][..],
+    ] {
+        assert!(
+            !matches!(classify_cortex_cli_tokens(h12_denied), CortexCliClass::ReadOnlySafe { .. }),
+            "H12 violation: agent shell must fail closed on {h12_denied:?}"
+        );
+    }
+    assert!(matches!(
+        classify_cortex_cli_tokens(&["adr", "lint"]),
+        CortexCliClass::ReadOnlySafe { .. }
+    ));
+    assert!(matches!(
+        classify_cortex_cli_tokens(&["adr", "health", "--json", "--strict"]),
+        CortexCliClass::ReadOnlySafe { .. }
+    ));
+
     // Exhaustive: every Clap DFS leaf is classified, and zero stale entries exist.
     let union: BTreeSet<Vec<String>> = ro_set.union(&mut_set).cloned().collect();
     let unclassified: Vec<&Vec<String>> = clap_leaf_set.difference(&union).collect();

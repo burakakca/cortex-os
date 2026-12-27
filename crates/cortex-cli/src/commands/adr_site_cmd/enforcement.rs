@@ -114,7 +114,11 @@ pub(super) fn attach_portal_enforcement_badges(
 
     for adr in by_uid.values_mut() {
         if adr.stage_status.eq_ignore_ascii_case("VETOED")
+            || adr.stage_status.eq_ignore_ascii_case("DEPRECATED")
+            || adr.stage_status.eq_ignore_ascii_case("SUPERSEDED")
+            || adr.stage_status.eq_ignore_ascii_case("REJECTED")
             || adr.epistemic_status.eq_ignore_ascii_case("VETOED")
+            || adr.epistemic_status.eq_ignore_ascii_case("VANILLA_UNVERIFIED")
         {
             continue;
         }

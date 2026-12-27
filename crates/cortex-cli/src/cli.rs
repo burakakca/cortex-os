@@ -284,8 +284,10 @@ impl Commands {
             }
             | AdrSubcommand::Add { .. }
             | AdrSubcommand::New(_)
+            | AdrSubcommand::Import(_)
             | AdrSubcommand::NewId { .. }
             | AdrSubcommand::Health { .. }
+            | AdrSubcommand::Site { vanilla: true, .. }
             | AdrSubcommand::Lint { .. }
             | AdrSubcommand::Audit { .. }
             | AdrSubcommand::Revoke { .. } => CommandInitPolicy::StatelessZeroDb,

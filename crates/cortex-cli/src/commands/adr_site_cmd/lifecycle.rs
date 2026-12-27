@@ -42,10 +42,11 @@ pub(super) struct NonActivePortalAdrMeta {
 pub(super) fn load_and_check_portal_ledger(
     ws: &Path,
     maintainers_opt: Option<&MaintainersRegistry>,
+    probe_host_solo_pin: bool,
 ) -> Result<(Option<AdrLifecycleLedger>, bool), (ExitCode, String)> {
     let loaded = load_adr_lifecycle_ledger_nofollow_with_raw(ws)
         .map_err(|e| tamper_err(format!("POLICY_TAMPER_DETECTED: {e}")))?;
-    let solo_verified = if maintainers_opt.is_none() {
+    let solo_verified = if maintainers_opt.is_none() && probe_host_solo_pin {
         let ch = try_resolve_cortex_home_dir().ok();
         match verify_solo_lifecycle_pin(
             ch.as_deref(),

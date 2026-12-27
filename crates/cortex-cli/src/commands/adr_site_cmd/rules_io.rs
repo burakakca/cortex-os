@@ -141,13 +141,15 @@ pub(super) fn collect_portal_rules_nofollow(
         .collect())
 }
 
-pub(super) fn load_constitution_nofollow(ws: &Path) -> Result<Constitution, (ExitCode, String)> {
+pub(super) fn load_constitution_nofollow(
+    ws: &Path,
+) -> Result<Option<Constitution>, (ExitCode, String)> {
     if !verify_dir_chain_nofollow(ws, &["_genesis"]).map_err(tamper_err)? {
-        return Ok(Constitution::default_profile());
+        return Ok(None);
     }
     let path = ws.join("_genesis").join("constitution.yaml");
     match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Constitution::default_profile()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(tamper_err(format!(
             "POLICY_TAMPER_DETECTED: lstat `{}`: {e}",
             path.display()
@@ -161,6 +163,7 @@ pub(super) fn load_constitution_nofollow(ws: &Path) -> Result<Constitution, (Exi
                 cortex_core::MAX_CONSTITUTION_BYTES as u64,
             )?;
             Constitution::from_yaml_str(&raw)
+                .map(Some)
                 .map_err(|e| usage_err(format!("invalid constitution.yaml: {e}")))
         }
     }

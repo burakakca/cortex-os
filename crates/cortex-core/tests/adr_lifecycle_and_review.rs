@@ -1100,6 +1100,8 @@ fn adr_health_lifecycle_codes_churn_reset_decisions_dir_and_sync_drift() {
         churn_min_age_days: DEFAULT_CHURN_MIN_AGE_DAYS,
         max_git_log_commits: DEFAULT_MAX_GIT_LOG_COMMITS,
         allow_shm_create: false,
+        vanilla: false,
+        adr_dir_override: None,
     };
 
     // 1. Unpinned solo ledger -> emits `ADR_LIFECYCLE_UNPINNED` and does NOT reset review/churn yet.

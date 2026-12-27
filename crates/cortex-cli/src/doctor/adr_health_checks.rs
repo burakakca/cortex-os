@@ -122,6 +122,8 @@ pub fn run_doc14_adr_health_check(opts: &DoctorOptions) -> Doc14Result {
         churn_min_age_days: DEFAULT_CHURN_MIN_AGE_DAYS,
         churn_commit_threshold: DEFAULT_CHURN_COMMIT_THRESHOLD,
         max_git_log_commits: DEFAULT_MAX_GIT_LOG_COMMITS,
+        vanilla: false,
+        adr_dir_override: None,
     };
 
     match evaluate_adr_health(&cfg) {
@@ -175,6 +177,9 @@ mod tests {
             scip_timed_out: false,
             scip_timeout_cause: None,
             db_detail: None,
+            vanilla_mode: false,
+            vanilla_adrs: 0,
+            resolved_adr_dir: None,
         }
     }
 

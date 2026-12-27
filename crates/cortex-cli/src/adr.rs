@@ -119,14 +119,10 @@ pub(crate) fn verify_safe_relative_md_path(rel: &str) -> io::Result<&Path> {
             format!("ADR path contains forbidden traversal component: {rel}"),
         ));
     }
-    if !p
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-    {
+    if !cortex_core::adr_dir_scan::is_markdown_adr_extension(p) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("ADR path is not a .md file: {rel}"),
+            format!("ADR path is not a .md/.markdown file: {rel}"),
         ));
     }
     Ok(p)
@@ -816,12 +812,8 @@ pub(crate) fn collect_staged_md_files(
 
     let staged_md: Vec<String> = staged_all
         .into_iter()
-        .filter(|p| {
-            Path::new(p)
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-        })
+        .filter(|p| cortex_core::adr_dir_scan::is_staged_adr_candidate_path(p))
+        .filter(|p| !cortex_core::adr_dir_scan::is_staged_boilerplate_blob(workspace_root, p))
         .collect();
 
     if staged_md.is_empty() {

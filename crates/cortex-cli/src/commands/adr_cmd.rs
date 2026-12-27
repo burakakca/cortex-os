@@ -90,6 +90,7 @@ pub fn run_adr_cli(adr_args: AdrArgs) -> ExitCode {
             })
         }
         AdrSubcommand::New(args) => super::adr_new::run_adr_new_cli(args),
+        AdrSubcommand::Import(args) => super::adr_import::run_adr_import_cli(args),
         AdrSubcommand::NewId { workspace, template, json } => {
             super::adr_new_id::run_adr_new_id_cli_with_template(workspace, template, json)
         }
@@ -102,34 +103,23 @@ pub fn run_adr_cli(adr_args: AdrArgs) -> ExitCode {
         AdrSubcommand::Add { source, dest_dir, lockfile, workspace, json } => {
             super::adr_registry_cmd::run_adr_add_impl(source, dest_dir, lockfile, workspace, json)
         }
-        AdrSubcommand::Lint { path, json } => super::adr_registry_cmd::run_adr_lint_impl(path, json),
-        AdrSubcommand::Update {
-            uid,
-            dest_dir,
-            lockfile,
-            workspace,
-            json,
-        } => super::adr_registry_cmd::run_adr_update_impl(
-            uid, dest_dir, lockfile, workspace, json,
-        ),
-        AdrSubcommand::Audit {
-            dest_dir,
-            lockfile,
-            workspace,
-            json,
-        } => super::adr_registry_cmd::run_adr_audit_impl(dest_dir, lockfile, workspace, json),
-        AdrSubcommand::Health {
-            strict,
-            workspace,
-            db,
-            json,
-        } => super::adr_health_cmd::run_adr_health_cli(strict, workspace, db, json),
-        AdrSubcommand::Site {
-            out,
-            workspace,
-            db,
-            json,
-        } => super::adr_site_cmd::run_adr_site_cli_impl(out, workspace, db, json),
+        AdrSubcommand::Lint { path, dir, json } => super::adr_registry_cmd::run_adr_lint_cli(path, dir, json),
+        AdrSubcommand::Update { uid, dest_dir, lockfile, workspace, json } => {
+            super::adr_registry_cmd::run_adr_update_impl(uid, dest_dir, lockfile, workspace, json)
+        }
+        AdrSubcommand::Audit { dest_dir, lockfile, workspace, json } => {
+            super::adr_registry_cmd::run_adr_audit_impl(dest_dir, lockfile, workspace, json)
+        }
+        AdrSubcommand::Health { strict, vanilla, dir, workspace, db, json } => {
+            super::adr_health_cmd::run_adr_health_cli_with_options(super::adr_health_cmd::AdrHealthCliOptions {
+                strict, vanilla, dir, workspace, explicit_db: db, emit_json: json,
+            })
+        }
+        AdrSubcommand::Site { out, vanilla, dir, workspace, db, json } => {
+            super::adr_site_cmd::run_adr_site_cli_with_options(super::adr_site_cmd::AdrSiteCliOptions {
+                out_dir: out, workspace_opt: workspace, db_opt: db, dir_override: dir, vanilla, emit_json: json,
+            })
+        }
         AdrSubcommand::Veto {
             target,
             staged,

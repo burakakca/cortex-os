@@ -76,6 +76,24 @@ pub struct AdrNewArgs {
     pub json: bool,
 }
 
+/// Arguments for human-only `cortex adr import` staging of vanilla Nygard/MADR ADRs (zero aliases).
+#[derive(Debug, Clone, Args)]
+pub struct AdrImportArgs {
+    /// Explicit YAML frontmatter sensitivity tier for newly staged `PROVISIONAL` ADRs (`local_only`, `shareable`, or `public`).
+    #[arg(long, value_enum)]
+    pub sensitivity: AdrDraftSensitivityArg,
+    /// Optional workspace-confined source ADR directory (defaults to auto-discovery).
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+    /// Preview import actions without writing any files.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// Canonical ADR deprecation/revocation reason taxonomy (`ADR-20261222-9807F7`, zero aliases).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum AdrRevocationKindArg {
@@ -136,6 +154,8 @@ pub enum AdrSubcommand {
     },
     /// Scaffold a brand-new `PROVISIONAL` ADR file under `docs/adr/` exclusively (`StatelessZeroDb`).
     New(AdrNewArgs),
+    /// Stage active unsealed Nygard/MADR ADRs into `docs/adr/` as `PROVISIONAL` drafts (`StatelessZeroDb`).
+    Import(AdrImportArgs),
     /// Generate a collision-safe `ADR-YYYYMMDD-<6HEX>` identifier strictly read-only (`StatelessZeroDb`).
     NewId {
         /// Optional starter MADR template printed to stdout with zero disk writes.
@@ -188,8 +208,11 @@ pub enum AdrSubcommand {
     },
     /// Lint ADR Markdown files for Trojan-Source Bidi chars, prompt injection, and UID format.
     Lint {
-        #[arg(default_value = "docs/adr")]
-        path: PathBuf,
+        /// Optional ADR file or directory path (auto-discovers conventional ADR dirs when omitted).
+        path: Option<PathBuf>,
+        /// Optional workspace-confined ADR directory path (conflicts with positional `[PATH]`).
+        #[arg(long, conflicts_with = "path")]
+        dir: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -217,12 +240,18 @@ pub enum AdrSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Audit local `docs/adr/` reality drift, dead `path_globs`, SCIP symbol drift, churn staleness,
+    /// Audit local ADR reality drift, dead `path_globs`, SCIP symbol drift, churn staleness,
     /// SQLite sync drift, and deterministic clause-level unit conflicts (`StatelessZeroDb`).
     Health {
         /// Exit non-zero (`EXIT 1`) when warnings are present in addition to errors.
         #[arg(long)]
         strict: bool,
+        /// Audit unsealed Nygard/MADR ADRs with strictly zero DB/SCIP/host touches.
+        #[arg(long, conflicts_with = "db")]
+        vanilla: bool,
+        /// Optional workspace-confined ADR directory path.
+        #[arg(long)]
+        dir: Option<PathBuf>,
         #[arg(long)]
         workspace: Option<PathBuf>,
         #[arg(long)]
@@ -232,8 +261,14 @@ pub enum AdrSubcommand {
     },
     /// Build a zero-server static HTML/JSON ADR portal (`shareable`/`public` only, `O_NOFOLLOW`).
     Site {
-        #[arg(long = "out", default_value = "target/cortex-portal")]
+        #[arg(long = "out", default_value = "cortex-portal")]
         out: PathBuf,
+        /// Render unsealed Nygard/MADR ADRs as `VANILLA_UNVERIFIED` with zero DB/host touches.
+        #[arg(long, conflicts_with = "db")]
+        vanilla: bool,
+        /// Optional workspace-confined ADR directory path.
+        #[arg(long)]
+        dir: Option<PathBuf>,
         #[arg(long)]
         workspace: Option<PathBuf>,
         #[arg(long)]

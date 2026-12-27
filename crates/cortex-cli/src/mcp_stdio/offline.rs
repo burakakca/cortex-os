@@ -508,6 +508,8 @@ pub(crate) fn offline_adr_health(id: Value, req: AdrHealthRequest, cfg: &McpBrid
         churn_min_age_days: DEFAULT_CHURN_MIN_AGE_DAYS,
         churn_commit_threshold: DEFAULT_CHURN_COMMIT_THRESHOLD,
         max_git_log_commits: DEFAULT_MAX_GIT_LOG_COMMITS,
+        vanilla: false,
+        adr_dir_override: None,
     };
 
     let report = match evaluate_adr_health(&health_cfg) {

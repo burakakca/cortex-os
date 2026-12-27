@@ -7,25 +7,37 @@ use super::lifecycle::{
     ApprovedPortalAdrMeta, NonActivePortalAdrMeta, apply_verified_lifecycle_ledger_to_portal,
     load_and_check_portal_ledger,
 };
-use super::rules_io::{
-    escape_html, tamper_err, usage_err,
-};
+use super::rules_io::{escape_html, tamper_err, usage_err};
 #[cfg(test)]
 use super::rules_io::collect_portal_rules_nofollow;
+use super::vanilla::{collect_vanilla_portal_adrs_nofollow, map_site_scan_err};
 use super::{PortalAdrItem, PortalData, PortalEdgeItem};
 use crate::adr::split_markdown_frontmatter;
-use crate::commands::common::read_nofollow_utf8_with_tamper_code;
 use crate::harnesses::io_safe::verify_dir_chain_nofollow;
+use crate::ipc::current_euid;
 use crate::serve::monotonic_iso8601_utc;
-use cortex_core::{
-    Constitution, DecisionScopeTarget, EpistemicStatus, MAX_ADR_FILE_BYTES, MaintainersRegistry,
-    PolicyLockfile, Reversibility, Sensitivity, StampedAdrVerificationOutcome,
-    StampedAdrVerifyContext, effective_quorum_floor, parse_markdown_adr,
-    verify_policy_lock_nofollow, verify_stamped_adr_readonly,
+use cortex_core::adr_dir_scan::{
+    AdrDirScanError, AdrFileReadFailure, ScannedAdrFile, canonicalize_workspace_root_nofollow,
+    resolve_adr_dir_nofollow, scan_adr_dir_recursive_nofollow,
 };
+use cortex_core::{
+    Constitution, DecisionScopeTarget, EpistemicStatus, MaintainersRegistry, PolicyLockfile,
+    Reversibility, Sensitivity, StampedAdrVerificationOutcome, StampedAdrVerifyContext,
+    effective_quorum_floor, parse_markdown_adr, verify_policy_lock_nofollow,
+    verify_stamped_adr_readonly,
+};
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CollectSiteAdrsOptions<'a> {
+    pub dir_override: Option<&'a Path>,
+    pub vanilla: bool,
+    pub probe_host_solo_pin: bool,
+    pub preverified_policy_lock: Option<&'a PolicyLockfile>,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct CollectedMarkdownAdrs {
@@ -36,13 +48,319 @@ pub(super) struct CollectedMarkdownAdrs {
     pub solo_ledger_verified: bool,
 }
 
+pub(super) struct StrictAdrVerifyEnv<'a> {
+    pub constitution: &'a Constitution,
+    pub maintainers_opt: Option<&'a MaintainersRegistry>,
+    pub policy_lock_opt: Option<&'a PolicyLockfile>,
+    pub now_iso: &'a str,
+}
+
+#[derive(Default)]
+pub(super) struct StrictAdrCollectState {
+    pub blocked_uids: std::collections::BTreeSet<String>,
+    pub approved_meta: std::collections::BTreeMap<String, ApprovedPortalAdrMeta>,
+    pub non_active_meta: std::collections::BTreeMap<String, NonActivePortalAdrMeta>,
+}
+
+fn resolve_strict_epistemic_outcome(
+    raw: &str,
+    uid: &str,
+    parsed: &cortex_core::ParsedAdrDocument,
+    epistemic: EpistemicStatus,
+    is_docs_adr: bool,
+    env: &StrictAdrVerifyEnv<'_>,
+    state: &mut StrictAdrCollectState,
+) -> Option<(String, String, String)> {
+    let fm = &parsed.frontmatter;
+    match epistemic {
+        EpistemicStatus::Constitutional => {
+            let anchored = env
+                .constitution
+                .axioms
+                .iter()
+                .any(|ax| ax.id == uid && ax.statement.trim() == parsed.body.trim());
+            if !anchored {
+                state.blocked_uids.insert(uid.to_string());
+                return None;
+            }
+            Some((
+                epistemic.as_str().to_string(),
+                "ACTIVE".to_string(),
+                "markdown".to_string(),
+            ))
+        }
+        EpistemicStatus::HumanVerified => match verify_stamped_adr_readonly(
+            raw,
+            uid,
+            &parsed.body,
+            parsed.raw_frontmatter_yaml.as_deref(),
+            fm,
+            &StampedAdrVerifyContext {
+                maintainers: env.maintainers_opt,
+                policy_lock: env.policy_lock_opt,
+                now_iso: env.now_iso,
+            },
+        ) {
+            StampedAdrVerificationOutcome::Approved {
+                stamp,
+                verified_approvers,
+                verified_vetoers,
+                required_quorum,
+                path_globs,
+                is_high_risk,
+                is_constitutional,
+            } => {
+                let verified_count = verified_approvers.len();
+                state.approved_meta.insert(
+                    uid.to_ascii_uppercase(),
+                    ApprovedPortalAdrMeta {
+                        uid: uid.to_string(),
+                        path_globs,
+                        risk_tags: fm.risk_tags.clone(),
+                        is_high_risk,
+                        is_constitutional,
+                        verified_approvers,
+                        verified_vetoers,
+                        amends: fm.amends.clone(),
+                        depends_on: fm.depends_on.clone(),
+                        supersedes: fm.supersedes.clone(),
+                        target_bound_digest: Some(stamp.bound_digest),
+                    },
+                );
+                Some((
+                    epistemic.as_str().to_string(),
+                    "ACTIVE".to_string(),
+                    format!("markdown ({verified_count}/{required_quorum} sigs verified)"),
+                ))
+            }
+            StampedAdrVerificationOutcome::Vetoed {
+                stamp,
+                verified_approvers,
+                verified_vetoers,
+                required_quorum,
+                path_globs,
+                is_high_risk,
+                ..
+            } => {
+                state.non_active_meta.insert(
+                    uid.to_ascii_uppercase(),
+                    NonActivePortalAdrMeta {
+                        path_globs,
+                        risk_tags: fm.risk_tags.clone(),
+                        is_high_risk,
+                        target_bound_digest: stamp.bound_digest,
+                    },
+                );
+                state.blocked_uids.insert(uid.to_string());
+                Some((
+                    "VETOED".to_string(),
+                    "VETOED".to_string(),
+                    format!(
+                        "markdown (vetoed by {}; {}/{required_quorum} sigs)",
+                        verified_vetoers.join(", "),
+                        verified_approvers.len()
+                    ),
+                ))
+            }
+            StampedAdrVerificationOutcome::UnverifiedSolo { stamp, .. } => {
+                if stamp.is_none() || !is_docs_adr {
+                    return None;
+                }
+                Some((
+                    "UNVERIFIED_STAMP_ONLY".to_string(),
+                    "UNVERIFIED".to_string(),
+                    "markdown (unverified solo stamp)".to_string(),
+                ))
+            }
+            StampedAdrVerificationOutcome::Denied {
+                verified_stamp,
+                path_globs,
+                is_high_risk,
+                ..
+            } => {
+                if let Some(stamp) = verified_stamp {
+                    state.non_active_meta.insert(
+                        uid.to_ascii_uppercase(),
+                        NonActivePortalAdrMeta {
+                            path_globs,
+                            risk_tags: fm.risk_tags.clone(),
+                            is_high_risk,
+                            target_bound_digest: stamp.bound_digest,
+                        },
+                    );
+                }
+                state.blocked_uids.insert(uid.to_string());
+                None
+            }
+        },
+        EpistemicStatus::Provisional => {
+            state.blocked_uids.insert(uid.to_string());
+            None
+        }
+    }
+}
+
+pub(super) fn evaluate_strict_markdown_adr(
+    raw: &str,
+    path: &Path,
+    is_docs_adr: bool,
+    env: &StrictAdrVerifyEnv<'_>,
+    state: &mut StrictAdrCollectState,
+) -> Option<PortalAdrItem> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ADR")
+        .to_ascii_uppercase();
+    let Ok(parsed) = parse_markdown_adr(raw) else {
+        state.blocked_uids.insert(stem);
+        let (fm_opt, _) = split_markdown_frontmatter(raw);
+        if let Some(fm_raw) = fm_opt {
+            for line in fm_raw.lines() {
+                if let Some(rest) = line.trim().strip_prefix("uid:") {
+                    let candidate = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+                    if !candidate.is_empty() {
+                        state.blocked_uids.insert(candidate.to_string());
+                    }
+                }
+            }
+        }
+        return None;
+    };
+    let uid = parsed
+        .frontmatter
+        .uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or(stem);
+    let sens = parsed
+        .frontmatter
+        .sensitivity
+        .unwrap_or(Sensitivity::LocalOnly);
+    let epistemic = parsed
+        .frontmatter
+        .epistemic_status
+        .unwrap_or(EpistemicStatus::Provisional);
+    if sens == Sensitivity::LocalOnly
+        || !matches!(
+            epistemic,
+            EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional
+        )
+    {
+        state.blocked_uids.insert(uid);
+        return None;
+    }
+    let (effective_epistemic, effective_stage, effective_source) =
+        resolve_strict_epistemic_outcome(raw, &uid, &parsed, epistemic, is_docs_adr, env, state)?;
+    let fm = parsed.frontmatter;
+    let title = fm
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| uid.clone());
+    let effective_rev = fm
+        .reversibility
+        .unwrap_or(Reversibility::OneWayDoor)
+        .as_str()
+        .to_string();
+    Some(PortalAdrItem {
+        uid,
+        title,
+        body: parsed.body,
+        epistemic_status: effective_epistemic,
+        stage_status: effective_stage,
+        reversibility: effective_rev,
+        sensitivity: sens.as_str().to_string(),
+        valid_from: fm.valid_from.unwrap_or_default(),
+        review_horizon_days: fm.review_horizon_days.unwrap_or(180),
+        source: effective_source,
+        last_reviewed_at: None,
+        contest_status: None,
+        enforcement_status: None,
+        enforcing_rules: Vec::new(),
+        advisory_rules: Vec::new(),
+    })
+}
+
+struct ScannedSiteAdrBatch {
+    files: Vec<(ScannedAdrFile, bool)>,
+    includes_canonical_docs_adr: bool,
+}
+
+fn scan_site_strict_sources_nofollow(
+    ws: &Path,
+    dir_override: Option<&Path>,
+) -> Result<ScannedSiteAdrBatch, (ExitCode, String)> {
+    let euid = current_euid();
+    let canon_ws = canonicalize_workspace_root_nofollow(ws).map_err(map_site_scan_err)?;
+    let mut entries = Vec::new();
+    let mut includes_canonical_docs_adr = dir_override.is_none();
+    if let Some(resolved) =
+        resolve_adr_dir_nofollow(&canon_ws, dir_override, false, euid).map_err(map_site_scan_err)?
+    {
+        let is_docs_adr = resolved.is_canonical_docs_adr;
+        includes_canonical_docs_adr |= is_docs_adr;
+        let scanned = scan_adr_dir_recursive_nofollow(&canon_ws, &resolved, euid, true)
+            .map_err(map_site_scan_err)?;
+        for f in scanned {
+            entries.push((f, is_docs_adr));
+        }
+    }
+    if dir_override.is_none() {
+        match resolve_adr_dir_nofollow(
+            &canon_ws,
+            Some(Path::new("_cortex/decisions")),
+            false,
+            euid,
+        ) {
+            Ok(Some(ext_dir)) => {
+                let scanned = scan_adr_dir_recursive_nofollow(&canon_ws, &ext_dir, euid, true)
+                    .map_err(map_site_scan_err)?;
+                for f in scanned {
+                    entries.push((f, false));
+                }
+            }
+            Ok(None) | Err(AdrDirScanError::NotFound(_)) => {}
+            Err(e) => return Err(map_site_scan_err(e)),
+        }
+    }
+    entries.sort_by(|a, b| a.0.abs_path.cmp(&b.0.abs_path));
+    Ok(ScannedSiteAdrBatch {
+        files: entries,
+        includes_canonical_docs_adr,
+    })
+}
+
+#[cfg(test)]
 pub(super) fn collect_markdown_adrs_nofollow(
     ws: &Path,
     constitution: &Constitution,
 ) -> Result<CollectedMarkdownAdrs, (ExitCode, String)> {
-    // `H11`: Always verify `policy.lock.json`, locked `required_axiom_ids`, and
-    // `_genesis/maintainers.toml` BEFORE checking ADR directories so tampering is never bypassed.
-    let policy_lock_opt = verify_policy_lock_nofollow(ws).map_err(tamper_err)?;
+    collect_markdown_adrs_nofollow_with_options(
+        ws,
+        constitution,
+        CollectSiteAdrsOptions {
+            dir_override: None,
+            vanilla: false,
+            probe_host_solo_pin: true,
+            preverified_policy_lock: None,
+        },
+    )
+}
+
+pub(super) fn collect_markdown_adrs_nofollow_with_options(
+    ws: &Path,
+    constitution: &Constitution,
+    opts: CollectSiteAdrsOptions<'_>,
+) -> Result<CollectedMarkdownAdrs, (ExitCode, String)> {
+    let policy_lock_opt = match opts.preverified_policy_lock {
+        Some(lock) => Some(lock.clone()),
+        None => verify_policy_lock_nofollow(ws).map_err(tamper_err)?,
+    };
     if let Some(ref lock) = policy_lock_opt {
         let ax_errs = cortex_core::check_required_axioms(&lock.effective_controls, constitution);
         if !ax_errs.is_empty() {
@@ -62,267 +380,81 @@ pub(super) fn collect_markdown_adrs_nofollow(
         None
     };
     let (loaded_ledger, solo_ledger_verified) =
-        load_and_check_portal_ledger(ws, maintainers_opt.as_ref())?;
-    let mut md_paths = Vec::new();
-    for rel_dir in [&["docs", "adr"][..], &["_cortex", "decisions"][..]] {
-        let is_docs_adr = rel_dir == ["docs", "adr"];
-        if !verify_dir_chain_nofollow(ws, rel_dir).map_err(tamper_err)? {
-            continue;
-        }
-        let adr_dir = rel_dir.iter().fold(ws.to_path_buf(), |p, seg| p.join(seg));
-        for entry in fs::read_dir(&adr_dir)
-            .map_err(|e| usage_err(format!("read_dir `{}`: {e}", adr_dir.display())))?
-        {
-            let p = entry.map_err(|e| usage_err(e.to_string()))?.path();
-            let meta = fs::symlink_metadata(&p).map_err(|e| {
-                tamper_err(format!("POLICY_TAMPER_DETECTED: lstat `{}`: {e}", p.display()))
-            })?;
-            if meta.file_type().is_symlink() {
-                return Err(tamper_err(format!(
-                    "POLICY_TAMPER_DETECTED: refusing symlinked ADR `{}`",
-                    p.display()
-                )));
-            }
-            if meta.file_type().is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-            {
-                md_paths.push((p, is_docs_adr));
-            }
-        }
+        load_and_check_portal_ledger(ws, maintainers_opt.as_ref(), opts.probe_host_solo_pin)?;
+
+    let now_iso = monotonic_iso8601_utc();
+    let env = StrictAdrVerifyEnv {
+        constitution,
+        maintainers_opt: maintainers_opt.as_ref(),
+        policy_lock_opt: policy_lock_opt.as_ref(),
+        now_iso: &now_iso,
+    };
+    if opts.vanilla {
+        return collect_vanilla_portal_adrs_nofollow(
+            ws,
+            opts.dir_override,
+            &env,
+            loaded_ledger.as_ref(),
+            solo_ledger_verified,
+        );
     }
-    if md_paths.is_empty() && loaded_ledger.is_none() {
+
+    let ScannedSiteAdrBatch {
+        files: md_entries,
+        includes_canonical_docs_adr,
+    } = scan_site_strict_sources_nofollow(ws, opts.dir_override)?;
+    if md_entries.is_empty() && (!includes_canonical_docs_adr || loaded_ledger.is_none()) {
         return Ok(CollectedMarkdownAdrs {
             policy_lock: policy_lock_opt,
             solo_ledger_verified,
             ..Default::default()
         });
     }
-    md_paths.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let now_iso = monotonic_iso8601_utc();
     let mut out = Vec::new();
-    let mut blocked_uids = std::collections::BTreeSet::new();
-    let mut approved_meta: std::collections::BTreeMap<String, ApprovedPortalAdrMeta> =
-        std::collections::BTreeMap::new();
-    let mut non_active_meta: std::collections::BTreeMap<String, NonActivePortalAdrMeta> =
-        std::collections::BTreeMap::new();
-    for (path, is_docs_adr) in md_paths {
-        let raw = read_nofollow_utf8_with_tamper_code(&path, MAX_ADR_FILE_BYTES as u64)?;
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("ADR")
-            .to_ascii_uppercase();
-        let Ok(parsed) = parse_markdown_adr(&raw) else {
-            blocked_uids.insert(stem);
-            let (fm_opt, _) = split_markdown_frontmatter(&raw);
-            if let Some(fm_raw) = fm_opt {
-                for line in fm_raw.lines() {
-                    if let Some(rest) = line.trim().strip_prefix("uid:") {
-                        let candidate = rest.trim().trim_matches(|c| c == '"' || c == '\'');
-                        if !candidate.is_empty() {
-                            blocked_uids.insert(candidate.to_string());
-                        }
-                    }
-                }
+    let mut state = StrictAdrCollectState::default();
+    for (file, is_docs_adr) in md_entries {
+        let raw = match file.content {
+            Ok(s) => s,
+            Err(AdrFileReadFailure::SizeLimitExceeded(sz)) => {
+                return Err(usage_err(format!(
+                    "ADR `{}` ({sz} B) exceeds 64 KiB limit",
+                    file.rel_path
+                )));
             }
-            continue;
+            Err(AdrFileReadFailure::InvalidUtf8OrNul(msg)) => {
+                return Err(usage_err(format!("ADR `{}`: {msg}", file.rel_path)));
+            }
         };
-        let fm = parsed.frontmatter;
-        let uid = fm
-            .uid
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or(stem);
-        // Fail-closed privacy & epistemic wall (`#38`, `#14`, `H11`): exclude `local_only`,
-        // `PROVISIONAL`, unanchored `CONSTITUTIONAL`, and unsigned/forged/vetoed `HUMAN_VERIFIED`
-        // Markdown ADRs, and record their UIDs in `blocked_uids` so stale SQLite rows NEVER
-        // resurrect them as `ACTIVE`.
-        let sens = fm.sensitivity.unwrap_or(Sensitivity::LocalOnly);
-        let epistemic = fm.epistemic_status.unwrap_or(EpistemicStatus::Provisional);
-        if sens == Sensitivity::LocalOnly
-            || !matches!(epistemic, EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional)
+        if let Some(item) =
+            evaluate_strict_markdown_adr(&raw, &file.abs_path, is_docs_adr, &env, &mut state)
         {
-            blocked_uids.insert(uid);
-            continue;
+            out.push(item);
         }
-        let (effective_epistemic, effective_stage, effective_source) = match epistemic {
-            EpistemicStatus::Constitutional => {
-                let anchored = constitution
-                    .axioms
-                    .iter()
-                    .any(|ax| ax.id == uid && ax.statement.trim() == parsed.body.trim());
-                if !anchored {
-                    blocked_uids.insert(uid);
-                    continue;
-                }
-                (
-                    epistemic.as_str().to_string(),
-                    "ACTIVE".to_string(),
-                    "markdown".to_string(),
-                )
-            }
-            EpistemicStatus::HumanVerified => match verify_stamped_adr_readonly(
-                &raw,
-                &uid,
-                &parsed.body,
-                parsed.raw_frontmatter_yaml.as_deref(),
-                &fm,
-                &StampedAdrVerifyContext {
-                    maintainers: maintainers_opt.as_ref(),
-                    policy_lock: policy_lock_opt.as_ref(),
-                    now_iso: &now_iso,
-                },
-            ) {
-                StampedAdrVerificationOutcome::Approved {
-                    stamp,
-                    verified_approvers,
-                    verified_vetoers,
-                    required_quorum,
-                    path_globs,
-                    is_high_risk,
-                    is_constitutional,
-                } => {
-                    let verified_count = verified_approvers.len();
-                    approved_meta.insert(
-                        uid.to_ascii_uppercase(),
-                        ApprovedPortalAdrMeta {
-                            uid: uid.clone(),
-                            path_globs,
-                            risk_tags: fm.risk_tags.clone(),
-                            is_high_risk,
-                            is_constitutional,
-                            verified_approvers,
-                            verified_vetoers,
-                            amends: fm.amends.clone(),
-                            depends_on: fm.depends_on.clone(),
-                            supersedes: fm.supersedes.clone(),
-                            target_bound_digest: Some(stamp.bound_digest),
-                        },
-                    );
-                    (
-                        epistemic.as_str().to_string(),
-                        "ACTIVE".to_string(),
-                        format!("markdown ({verified_count}/{required_quorum} sigs verified)"),
-                    )
-                }
-                StampedAdrVerificationOutcome::Vetoed {
-                    stamp,
-                    verified_approvers,
-                    verified_vetoers,
-                    required_quorum,
-                    path_globs,
-                    is_high_risk,
-                    ..
-                } => {
-                    non_active_meta.insert(
-                        uid.to_ascii_uppercase(),
-                        NonActivePortalAdrMeta {
-                            path_globs,
-                            risk_tags: fm.risk_tags.clone(),
-                            is_high_risk,
-                            target_bound_digest: stamp.bound_digest,
-                        },
-                    );
-                    blocked_uids.insert(uid.clone());
-                    (
-                        "VETOED".to_string(),
-                        "VETOED".to_string(),
-                        format!(
-                            "markdown (vetoed by {}; {}/{required_quorum} sigs)",
-                            verified_vetoers.join(", "),
-                            verified_approvers.len()
-                        ),
-                    )
-                }
-                StampedAdrVerificationOutcome::UnverifiedSolo { stamp, .. } => {
-                    if stamp.is_none() || !is_docs_adr {
-                        continue;
-                    }
-                    (
-                        "UNVERIFIED_STAMP_ONLY".to_string(),
-                        "UNVERIFIED".to_string(),
-                        "markdown (unverified solo stamp)".to_string(),
-                    )
-                }
-                StampedAdrVerificationOutcome::Denied {
-                    verified_stamp,
-                    path_globs,
-                    is_high_risk,
-                    ..
-                } => {
-                    if let Some(stamp) = verified_stamp {
-                        non_active_meta.insert(
-                            uid.to_ascii_uppercase(),
-                            NonActivePortalAdrMeta {
-                                path_globs,
-                                risk_tags: fm.risk_tags.clone(),
-                                is_high_risk,
-                                target_bound_digest: stamp.bound_digest,
-                            },
-                        );
-                    }
-                    blocked_uids.insert(uid);
-                    continue;
-                }
-            },
-            EpistemicStatus::Provisional => {
-                blocked_uids.insert(uid);
-                continue;
-            }
-        };
-        let title = fm.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).unwrap_or_else(|| uid.clone());
-        let effective_rev = fm
-            .reversibility
-            .unwrap_or(Reversibility::OneWayDoor)
-            .as_str()
-            .to_string();
-        out.push(PortalAdrItem {
-            uid,
-            title,
-            body: parsed.body,
-            epistemic_status: effective_epistemic,
-            stage_status: effective_stage,
-            reversibility: effective_rev,
-            sensitivity: sens.as_str().to_string(),
-            valid_from: fm.valid_from.unwrap_or_default(),
-            review_horizon_days: fm.review_horizon_days.unwrap_or(180),
-            source: effective_source,
-            last_reviewed_at: None,
-            contest_status: None,
-            enforcement_status: None,
-            enforcing_rules: Vec::new(),
-            advisory_rules: Vec::new(),
-        });
     }
 
-    if let Some(ref ledger) = loaded_ledger {
+    if includes_canonical_docs_adr && let Some(ref ledger) = loaded_ledger {
         apply_verified_lifecycle_ledger_to_portal(
             ledger,
             maintainers_opt.as_ref(),
             policy_lock_opt.as_ref(),
             solo_ledger_verified,
-            &approved_meta,
-            &non_active_meta,
+            &state.approved_meta,
+            &state.non_active_meta,
             &now_iso,
             &mut out,
-            &mut blocked_uids,
+            &mut state.blocked_uids,
         )?;
     }
 
-    let blocked_upper: std::collections::BTreeSet<String> = blocked_uids
+    let blocked_upper: std::collections::BTreeSet<String> = state
+        .blocked_uids
         .iter()
         .map(|u| u.to_ascii_uppercase())
         .collect();
-    blocked_uids = blocked_upper;
-
     let amendment_edges = collect_markdown_epistemic_edges(
-        &approved_meta,
-        &blocked_uids,
+        &state.approved_meta,
+        &blocked_upper,
         constitution,
         maintainers_opt.as_ref(),
         policy_lock_opt.as_ref(),
@@ -331,14 +463,14 @@ pub(super) fn collect_markdown_adrs_nofollow(
 
     Ok(CollectedMarkdownAdrs {
         items: out,
-        blocked_uids,
+        blocked_uids: blocked_upper,
         amendment_edges,
         policy_lock: policy_lock_opt,
         solo_ledger_verified,
     })
 }
 
-fn collect_markdown_epistemic_edges(
+pub(super) fn collect_markdown_epistemic_edges(
     approved_meta: &std::collections::BTreeMap<String, ApprovedPortalAdrMeta>,
     blocked_uids: &std::collections::BTreeSet<String>,
     constitution: &Constitution,
@@ -551,10 +683,10 @@ r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewpo
 <style>:root{{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922}}*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}}header,.controls{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:12px 20px;background:var(--panel);border-bottom:1px solid var(--border)}}.brand{{font-weight:700;color:var(--acc)}}input,select{{background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font:inherit}}main{{padding:20px;max-width:1200px;margin:0 auto;display:grid;gap:14px}}.card{{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:8px}}.k{{color:var(--muted);font-size:12px}}.badge{{display:inline-block;padding:2px 6px;border-radius:4px;border:1px solid var(--border);font-size:11px;margin-right:6px}}.badge.ok{{border-color:var(--ok);color:var(--ok)}}.badge.warn{{border-color:var(--warn);color:var(--warn)}}h2{{margin:4px 0 8px 0;font-size:16px;color:var(--acc)}}</style>
 </head><body>
 <header><div class="brand">CORTEX-OS Static ADR Portal ({proj})</div><div class="k">Generated: {generated_ts} · Zero-CDN · local_only excluded</div></header>
-<div class="controls"><input id="q" type="search" size="34" placeholder="Filter ADRs, axioms, rules..."><select id="st"><option value="">All Epistemic</option><option value="CONSTITUTIONAL">CONSTITUTIONAL</option><option value="HUMAN_VERIFIED">HUMAN_VERIFIED</option><option value="UNVERIFIED_STAMP_ONLY">UNVERIFIED_STAMP_ONLY</option><option value="VETOED">VETOED</option></select></div>
+<div class="controls"><input id="q" type="search" size="34" placeholder="Filter ADRs, axioms, rules..."><select id="st"><option value="">All Epistemic</option><option value="CONSTITUTIONAL">CONSTITUTIONAL</option><option value="HUMAN_VERIFIED">HUMAN_VERIFIED</option><option value="UNVERIFIED_STAMP_ONLY">UNVERIFIED_STAMP_ONLY</option><option value="VANILLA_UNVERIFIED">VANILLA_UNVERIFIED</option><option value="VETOED">VETOED</option></select></div>
 <main id="app"><section id="static-summary"><h2>Decisions &amp; ADRs</h2>{fallback}</section></main>
 <script id="portal-data" type="application/json">{safe_json}</script>
-<script>(()=>{{const d=JSON.parse(document.getElementById("portal-data").textContent||"{{}}"),app=document.getElementById("app"),qE=document.getElementById("q"),sE=document.getElementById("st");const el=(t,tx,c)=>{{const n=document.createElement(t);if(tx!=null)n.textContent=String(tx);if(c)n.className=c;return n;}};function render(){{const q=(qE.value||"").toLowerCase(),st=sE.value||"";app.replaceChildren();const sA=el("section");sA.appendChild(el("h2","ADR Timeline ("+(d.adrs||[]).length+")"));for(const a of (d.adrs||[]).slice().sort((x,y)=>(y.valid_from||"").localeCompare(x.valid_from||""))){{if(st&&a.epistemic_status!==st)continue;if(q&&!(a.uid+" "+a.title+" "+a.body+" "+(a.source||"")).toLowerCase().includes(q))continue;const c=el("article",null,"card");c.appendChild(el("h3",a.uid+" — "+a.title));const m=el("div");m.appendChild(el("span",a.epistemic_status,(a.epistemic_status==="VETOED"||a.epistemic_status==="UNVERIFIED_STAMP_ONLY")?"badge warn":"badge ok"));m.appendChild(el("span",a.stage_status,(a.stage_status==="VETOED"||a.stage_status==="UNVERIFIED")?"badge warn":"badge"));m.appendChild(el("span",a.sensitivity,"badge"));if(a.source)m.appendChild(el("span",a.source,"badge"));if(Array.isArray(a.enforcing_rules)&&a.enforcing_rules.length)m.appendChild(el("span","Enforced in CI: "+a.enforcing_rules.join(", "),"badge ok"));if(Array.isArray(a.advisory_rules)&&a.advisory_rules.length)m.appendChild(el("span","Advisory: "+a.advisory_rules.join(", "),"badge warn"));if(a.last_reviewed_at)m.appendChild(el("span","Reviewed: "+String(a.last_reviewed_at).slice(0,10),"badge ok"));if(a.contest_status==="contested")m.appendChild(el("span","CONTESTED","badge warn"));const am=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.src_uid===a.uid).map(e=>e.dst_uid);if(am.length)m.appendChild(el("span","Amends: "+am.join(", "),"badge"));const amb=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.dst_uid===a.uid).map(e=>e.src_uid);if(amb.length)m.appendChild(el("span","Amended by: "+amb.join(", "),"badge warn"));const dep=[...new Set((d.edges||[]).filter(e=>e.relation==="DEPENDS_ON"&&e.src_uid===a.uid).map(e=>e.dst_uid))].sort();if(dep.length)m.appendChild(el("span","Depends on: "+dep.join(", "),"badge"));const depb=[...new Set((d.edges||[]).filter(e=>e.relation==="DEPENDS_ON"&&e.dst_uid===a.uid).map(e=>e.src_uid))].sort();if(depb.length)m.appendChild(el("span","Depended on by: "+depb.join(", "),"badge"));const cf=[...new Set((d.edges||[]).filter(e=>e.relation==="CONFLICTS_WITH"&&(e.src_uid===a.uid||e.dst_uid===a.uid)).map(e=>e.src_uid===a.uid?e.dst_uid:e.src_uid))].sort();if(cf.length)m.appendChild(el("span","Conflicts with: "+cf.join(", "),"badge warn"));m.appendChild(el("span",a.valid_from||"undated","k"));c.appendChild(m);c.appendChild(el("p",a.body));sA.appendChild(c);}}app.appendChild(sA);const sX=el("section");sX.appendChild(el("h2","Constitution Axioms ("+((d.constitution&&d.constitution.axioms)||[]).length+")"));for(const x of ((d.constitution&&d.constitution.axioms)||[])){{const c=el("div",null,"card");c.appendChild(el("strong",x.id+" ("+x.reversibility+")"));c.appendChild(el("p",x.statement));sX.appendChild(c);}}app.appendChild(sX);const sR=el("section");sR.appendChild(el("h2","Rules Overview ("+(d.rules||[]).length+")"));for(const r of (d.rules||[])){{const c=el("div",null,"card");c.appendChild(el("strong",r.id+" ["+r.severity+"] "));c.appendChild(el("span",r.source_path+" ","k"));if(Array.isArray(r.enforces)&&r.enforces.length)c.appendChild(el("span","Enforces: "+r.enforces.join(", "),"badge"));c.appendChild(el("p",r.summary));sR.appendChild(c);}}app.appendChild(sR);const sE2=el("section");sE2.appendChild(el("h2","Supersession & Graph Links ("+(d.edges||[]).length+")"));for(const e of (d.edges||[]))sE2.appendChild(el("div",e.src_uid+" --["+e.relation+"]--> "+e.dst_uid,"card"));app.appendChild(sE2);}}qE.addEventListener("input",render);sE.addEventListener("change",render);render();}})();</script>
+<script>(()=>{{const d=JSON.parse(document.getElementById("portal-data").textContent||"{{}}"),app=document.getElementById("app"),qE=document.getElementById("q"),sE=document.getElementById("st");const el=(t,tx,c)=>{{const n=document.createElement(t);if(tx!=null)n.textContent=String(tx);if(c)n.className=c;return n;}};function render(){{const q=(qE.value||"").toLowerCase(),st=sE.value||"";app.replaceChildren();const sA=el("section");sA.appendChild(el("h2","ADR Timeline ("+(d.adrs||[]).length+")"));for(const a of (d.adrs||[]).slice().sort((x,y)=>(y.valid_from||"").localeCompare(x.valid_from||""))){{if(st&&a.epistemic_status!==st)continue;if(q&&!(a.uid+" "+a.title+" "+a.body+" "+(a.source||"")).toLowerCase().includes(q))continue;const c=el("article",null,"card");c.appendChild(el("h3",a.uid+" — "+a.title));const m=el("div");m.appendChild(el("span",a.epistemic_status,(a.epistemic_status==="VETOED"||a.epistemic_status==="UNVERIFIED_STAMP_ONLY"||a.epistemic_status==="VANILLA_UNVERIFIED")?"badge warn":"badge ok"));m.appendChild(el("span",a.stage_status,(a.stage_status==="VETOED"||a.stage_status==="UNVERIFIED"||a.stage_status==="DEPRECATED"||a.stage_status==="SUPERSEDED"||a.stage_status==="REJECTED")?"badge warn":"badge"));m.appendChild(el("span",a.sensitivity,"badge"));if(a.source)m.appendChild(el("span",a.source,"badge"));if(Array.isArray(a.enforcing_rules)&&a.enforcing_rules.length)m.appendChild(el("span","Enforced in CI: "+a.enforcing_rules.join(", "),"badge ok"));if(Array.isArray(a.advisory_rules)&&a.advisory_rules.length)m.appendChild(el("span","Advisory: "+a.advisory_rules.join(", "),"badge warn"));if(a.last_reviewed_at)m.appendChild(el("span","Reviewed: "+String(a.last_reviewed_at).slice(0,10),"badge ok"));if(a.contest_status==="contested")m.appendChild(el("span","CONTESTED","badge warn"));const am=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.src_uid===a.uid).map(e=>e.dst_uid);if(am.length)m.appendChild(el("span","Amends: "+am.join(", "),"badge"));const amb=(d.edges||[]).filter(e=>e.relation==="AMENDS"&&e.dst_uid===a.uid).map(e=>e.src_uid);if(amb.length)m.appendChild(el("span","Amended by: "+amb.join(", "),"badge warn"));const dep=[...new Set((d.edges||[]).filter(e=>e.relation==="DEPENDS_ON"&&e.src_uid===a.uid).map(e=>e.dst_uid))].sort();if(dep.length)m.appendChild(el("span","Depends on: "+dep.join(", "),"badge"));const depb=[...new Set((d.edges||[]).filter(e=>e.relation==="DEPENDS_ON"&&e.dst_uid===a.uid).map(e=>e.src_uid))].sort();if(depb.length)m.appendChild(el("span","Depended on by: "+depb.join(", "),"badge"));const cf=[...new Set((d.edges||[]).filter(e=>e.relation==="CONFLICTS_WITH"&&(e.src_uid===a.uid||e.dst_uid===a.uid)).map(e=>e.src_uid===a.uid?e.dst_uid:e.src_uid))].sort();if(cf.length)m.appendChild(el("span","Conflicts with: "+cf.join(", "),"badge warn"));m.appendChild(el("span",a.valid_from||"undated","k"));c.appendChild(m);c.appendChild(el("p",a.body));sA.appendChild(c);}}app.appendChild(sA);const sX=el("section");sX.appendChild(el("h2","Constitution Axioms ("+((d.constitution&&d.constitution.axioms)||[]).length+")"));for(const x of ((d.constitution&&d.constitution.axioms)||[])){{const c=el("div",null,"card");c.appendChild(el("strong",x.id+" ("+x.reversibility+")"));c.appendChild(el("p",x.statement));sX.appendChild(c);}}app.appendChild(sX);const sR=el("section");sR.appendChild(el("h2","Rules Overview ("+(d.rules||[]).length+")"));for(const r of (d.rules||[])){{const c=el("div",null,"card");c.appendChild(el("strong",r.id+" ["+r.severity+"] "));c.appendChild(el("span",r.source_path+" ","k"));if(Array.isArray(r.enforces)&&r.enforces.length)c.appendChild(el("span","Enforces: "+r.enforces.join(", "),"badge"));c.appendChild(el("p",r.summary));sR.appendChild(c);}}app.appendChild(sR);const sE2=el("section");sE2.appendChild(el("h2","Supersession & Graph Links ("+(d.edges||[]).length+")"));for(const e of (d.edges||[]))sE2.appendChild(el("div",e.src_uid+" --["+e.relation+"]--> "+e.dst_uid,"card"));app.appendChild(sE2);}}qE.addEventListener("input",render);sE.addEventListener("change",render);render();}})();</script>
 </body></html>
 "#
     )

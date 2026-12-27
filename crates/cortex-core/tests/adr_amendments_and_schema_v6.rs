@@ -696,6 +696,8 @@ fn adr_health_handles_v5_and_v6_dbs_suppresses_amended_unit_conflicts_and_checks
         churn_min_age_days: DEFAULT_CHURN_MIN_AGE_DAYS,
         churn_commit_threshold: DEFAULT_CHURN_COMMIT_THRESHOLD,
         max_git_log_commits: DEFAULT_MAX_GIT_LOG_COMMITS,
+        vanilla: false,
+        adr_dir_override: None,
     };
 
     // Run `adr_health` under `cloud_llm` (no DB / v5 DB compatibility):

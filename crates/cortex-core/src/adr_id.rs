@@ -377,8 +377,20 @@ pub fn scan_workspace_adr_uids_nofollow_with_euid(
     Ok(occupied)
 }
 
+fn blake3_upper_hex_8(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let digest = blake3::hash(bytes);
+    let mut out = String::with_capacity(8);
+    for &b in &digest.as_bytes()[..4] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// Derive a canonical uppercase fallback ADR UID from a Markdown file path, deduplicating
-/// existing `ADR-` / `DEC-` / `AX-` prefixes (matching `md_sync` and `adr.rs`).
+/// existing `ADR-` / `DEC-` / `AX-` prefixes and bounding stems exceeding 64 characters to
+/// `<= 55` ASCII chars + `'-'` + 8-hex uppercase `BLAKE3(stem)` (`is_valid_adr_uid`).
 pub fn derive_canonical_adr_fallback_uid(md_path: &Path) -> String {
     let stem = md_path
         .file_stem()
@@ -396,15 +408,27 @@ pub fn derive_canonical_adr_fallback_uid(md_path: &Path) -> String {
         .collect();
     let trimmed = cleaned.trim_matches('-');
     if trimmed.is_empty() {
-        "ADR-UNNAMED".to_string()
-    } else if trimmed.starts_with("ADR-")
+        return if stem.trim().is_empty() {
+            "ADR-UNNAMED".to_string()
+        } else {
+            format!("ADR-{}", blake3_upper_hex_8(stem.as_bytes()))
+        };
+    }
+    let candidate = if trimmed.starts_with("ADR-")
         || trimmed.starts_with("DEC-")
         || trimmed.starts_with("AX-")
     {
         trimmed.to_string()
     } else {
         format!("ADR-{trimmed}")
+    };
+    if candidate.len() <= 64 {
+        return candidate;
     }
+    let hash8 = blake3_upper_hex_8(stem.as_bytes());
+    let prefix = candidate[..55].trim_end_matches('-');
+    let safe_prefix = if prefix.is_empty() { "ADR" } else { prefix };
+    format!("{safe_prefix}-{hash8}")
 }
 
 /// Build the canonical SQLite `nodes.body` representation for a Markdown ADR, appending
@@ -574,6 +598,20 @@ mod tests {
             derive_canonical_adr_fallback_uid(Path::new("docs/adr/ADR-20261215-2C9408.md")),
             "ADR-20261215-2C9408"
         );
+        // Stems producing > 64 chars are deterministically bounded with 8-hex BLAKE3 suffix.
+        let long_a = Path::new(
+            "docs/decisions/0012-use-deterministic-multi-region-event-sourcing-with-compaction-v1.md",
+        );
+        let long_b = Path::new(
+            "docs/decisions/0012-use-deterministic-multi-region-event-sourcing-with-compaction-v2.md",
+        );
+        let uid_a = derive_canonical_adr_fallback_uid(long_a);
+        let uid_b = derive_canonical_adr_fallback_uid(long_b);
+        assert!(uid_a.len() <= 64 && is_valid_adr_uid(&uid_a), "{uid_a}");
+        assert!(uid_b.len() <= 64 && is_valid_adr_uid(&uid_b), "{uid_b}");
+        assert_ne!(uid_a, uid_b, "distinct long stems must not collide");
+        let non_ascii = derive_canonical_adr_fallback_uid(Path::new("docs/decisions/日本語.md"));
+        assert!(is_valid_adr_uid(&non_ascii), "{non_ascii}");
     }
 
     #[test]

@@ -8,19 +8,22 @@ mod enforcement;
 mod lifecycle;
 mod render;
 mod rules_io;
+mod vanilla;
 
 pub use rules_io::escape_html;
 
 use super::common::{
-    resolve_cortex_home_dir, resolve_workspace_namespace, resolve_workspace_or_cwd,
+    compute_workspace_namespace_readonly, resolve_cortex_home_dir, resolve_workspace_or_cwd,
     validate_safe_cli_output_path,
 };
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::ipc::current_euid;
 use crate::serve::monotonic_iso8601_utc;
 use cortex_admin::AdminRuleItem;
+use cortex_core::adr_dir_scan::is_cortex_initialized_workspace;
 use cortex_core::adr_health::{OpenRoOutcome, open_sqlite_readonly_wal_safe};
-use render::{collect_markdown_adrs_nofollow, render_portal_html};
+use cortex_core::Constitution;
+use render::{CollectSiteAdrsOptions, collect_markdown_adrs_nofollow_with_options, render_portal_html};
 use rules_io::{
     collect_portal_rules_nofollow, escape_json_html_breakers, is_portal_visible_epistemic,
     is_portal_visible_sensitivity, load_constitution_nofollow, tamper_err, usage_err,
@@ -95,7 +98,10 @@ pub struct PortalData {
     pub edges: Vec<PortalEdgeItem>,
 }
 
-fn verify_and_prepare_out_dir(ws: &Path, out_dir: &Path) -> Result<(), (ExitCode, String)> {
+fn validate_out_dir_readonly(
+    ws: &Path,
+    out_dir: &Path,
+) -> Result<Vec<PathBuf>, (ExitCode, String)> {
     let _canon = validate_safe_cli_output_path(out_dir, Some(ws))?;
     let mut ancestors = Vec::new();
     let mut cur = Some(out_dir);
@@ -125,12 +131,31 @@ fn verify_and_prepare_out_dir(ws: &Path, out_dir: &Path) -> Result<(), (ExitCode
             Ok(_) => {}
         }
     }
-    for anc in &ancestors {
-        if !anc.exists() {
-            fs::DirBuilder::new()
-                .mode(0o755)
-                .create(anc)
-                .map_err(|e| usage_err(format!("failed creating `{}`: {e}", anc.display())))?;
+    Ok(ancestors)
+}
+
+fn create_out_dir_nofollow(ancestors: &[PathBuf]) -> Result<(), (ExitCode, String)> {
+    for anc in ancestors {
+        match fs::symlink_metadata(anc) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::DirBuilder::new()
+                    .mode(0o755)
+                    .create(anc)
+                    .map_err(|ce| usage_err(format!("failed creating `{}`: {ce}", anc.display())))?;
+            }
+            Err(e) => {
+                return Err(tamper_err(format!(
+                    "POLICY_TAMPER_DETECTED: lstat `{}`: {e}",
+                    anc.display()
+                )));
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(tamper_err(format!(
+                    "POLICY_TAMPER_DETECTED: refusing symlink/non-dir `{}`",
+                    anc.display()
+                )));
+            }
+            Ok(_) => {}
         }
     }
     Ok(())
@@ -327,140 +352,61 @@ fn collect_portal_edges(
     edges
 }
 
-pub fn run_adr_site_cli_impl(
-    out_dir: PathBuf,
-    workspace_opt: Option<PathBuf>,
-    db_opt: Option<PathBuf>,
-    emit_json: bool,
-) -> ExitCode {
-    let ws = match resolve_workspace_or_cwd(workspace_opt) {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("cortex adr site error: {e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
-    };
-    if let Err((code, msg)) = verify_and_prepare_out_dir(&ws, &out_dir) {
-        eprintln!("{msg}");
-        return code;
-    }
-    let constitution = match load_constitution_nofollow(&ws) {
-        Ok(c) => c,
-        Err((code, msg)) => {
-            eprintln!("{msg}");
-            return code;
-        }
-    };
-    let mut by_uid: BTreeMap<String, PortalAdrItem> = BTreeMap::new();
-    let mut excluded_upper_uids: BTreeSet<String> = BTreeSet::new();
-    let (policy_lock_opt, solo_ledger_verified, md_amendment_edges) =
-        match collect_markdown_adrs_nofollow(&ws, &constitution) {
-            Ok(collected) => {
-                for b in collected.blocked_uids {
-                    excluded_upper_uids.insert(b.to_ascii_uppercase());
-                }
-                for item in collected.items {
-                    by_uid.insert(item.uid.clone(), item);
-                }
-                (
-                    collected.policy_lock,
-                    collected.solo_ledger_verified,
-                    collected.amendment_edges,
-                )
-            }
-            Err((code, msg)) => {
-                eprintln!("{msg}");
-                return code;
-            }
-        };
-    let rules = match collect_portal_rules_nofollow(&ws, policy_lock_opt.as_ref()) {
-        Ok(r) => r,
-        Err((code, msg)) => {
-            eprintln!("{msg}");
-            return code;
-        }
-    };
+/// Options for `cortex adr site`.
+pub struct AdrSiteCliOptions {
+    pub out_dir: PathBuf,
+    pub workspace_opt: Option<PathBuf>,
+    pub db_opt: Option<PathBuf>,
+    pub dir_override: Option<PathBuf>,
+    pub vanilla: bool,
+    pub emit_json: bool,
+}
 
+fn empty_uninitialized_constitution() -> Constitution {
+    let mut c = Constitution::default_profile();
+    c.version = "none".to_string();
+    c.project_id = None;
+    c.identity.profile = "uninitialized".to_string();
+    c.axioms.clear();
+    c
+}
+
+fn open_site_sqlite_readonly(
+    db_opt: Option<&Path>,
+    zero_host_touch: bool,
+) -> Result<Option<rusqlite::Connection>, (ExitCode, String)> {
     let euid = current_euid();
-    let default_db = resolve_cortex_home_dir().join("cortex.sqlite");
-    let conn_opt = match db_opt {
-        Some(ref p) => match open_sqlite_readonly_wal_safe(p, euid, true) {
-            OpenRoOutcome::Opened(c) => Some(c),
-            OpenRoOutcome::Tamper(msg) => {
-                eprintln!("POLICY_TAMPER_DETECTED: {msg}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
+    if let Some(p) = db_opt {
+        return match open_sqlite_readonly_wal_safe(p, euid, true) {
+            OpenRoOutcome::Opened(c) => Ok(Some(c)),
+            OpenRoOutcome::Tamper(msg) => Err(tamper_err(format!("POLICY_TAMPER_DETECTED: {msg}"))),
             OpenRoOutcome::Absent
             | OpenRoOutcome::SandboxRestricted(_)
             | OpenRoOutcome::Unreadable(_) => {
-                eprintln!("cortex adr site db open failed for `{}`", p.display());
-                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                Err(usage_err(format!("cortex adr site db open failed for `{}`", p.display())))
             }
-        },
-        None => match open_sqlite_readonly_wal_safe(&default_db, euid, false) {
-            OpenRoOutcome::Opened(c) => Some(c),
-            OpenRoOutcome::Tamper(msg) => {
-                eprintln!("POLICY_TAMPER_DETECTED: {msg}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            OpenRoOutcome::Absent
-            | OpenRoOutcome::SandboxRestricted(_)
-            | OpenRoOutcome::Unreadable(_) => None,
-        },
-    };
-
-    let ns = resolve_workspace_namespace(&ws, None);
-    let axiom_ids_upper: BTreeSet<String> = constitution
-        .axioms
-        .iter()
-        .map(|ax| ax.id.trim().to_ascii_uppercase())
-        .collect();
-
-    if let Some(ref conn) = conn_opt
-        && let Ok(rows) = load_sqlite_portal_rows(conn, &ns)
-    {
-        enforcement::merge_sqlite_portal_rows(
-            rows,
-            solo_ledger_verified,
-            &mut by_uid,
-            &mut excluded_upper_uids,
-        );
+        };
     }
-    enforcement::attach_portal_enforcement_badges(&mut by_uid, &rules);
-    let edges = collect_portal_edges(
-        conn_opt.as_ref(),
-        &ns,
-        &by_uid,
-        &axiom_ids_upper,
-        &excluded_upper_uids,
-        md_amendment_edges,
-    );
+    if zero_host_touch {
+        return Ok(None);
+    }
+    let default_db = resolve_cortex_home_dir().join("cortex.sqlite");
+    match open_sqlite_readonly_wal_safe(&default_db, euid, false) {
+        OpenRoOutcome::Opened(c) => Ok(Some(c)),
+        OpenRoOutcome::Tamper(msg) => Err(tamper_err(format!("POLICY_TAMPER_DETECTED: {msg}"))),
+        OpenRoOutcome::Absent
+        | OpenRoOutcome::SandboxRestricted(_)
+        | OpenRoOutcome::Unreadable(_) => Ok(None),
+    }
+}
 
-    let portal = PortalData {
-        generated_at: monotonic_iso8601_utc(),
-        project_id: constitution.project_id.clone(),
-        constitution: PortalConstitution {
-            version: constitution.version,
-            project_id: constitution.project_id,
-            identity_profile: constitution.identity.profile,
-            axioms: constitution
-                .axioms
-                .into_iter()
-                .map(|ax| PortalAxiomItem {
-                    id: ax.id,
-                    statement: ax.statement,
-                    reversibility: ax.reversibility.as_str().to_string(),
-                    weight: ax.weight,
-                    review_horizon_days: ax.review_horizon_days,
-                })
-                .collect(),
-        },
-        adrs: by_uid.into_values().collect(),
-        rules,
-        edges,
-    };
-
-    let raw_json = match serde_json::to_string_pretty(&portal) {
+fn write_portal_outputs(
+    out_dir: &Path,
+    out_ancestors: &[PathBuf],
+    portal: &PortalData,
+    emit_json: bool,
+) -> ExitCode {
+    let raw_json = match serde_json::to_string_pretty(portal) {
         Ok(s) => escape_json_html_breakers(&s),
         Err(e) => {
             eprintln!("cortex adr site serialization failed: {e}");
@@ -468,9 +414,12 @@ pub fn run_adr_site_cli_impl(
         }
     };
     let inline_json =
-        escape_json_html_breakers(&serde_json::to_string(&portal).unwrap_or_default());
-    let html = render_portal_html(&portal, &inline_json);
-
+        escape_json_html_breakers(&serde_json::to_string(portal).unwrap_or_default());
+    let html = render_portal_html(portal, &inline_json);
+    if let Err((code, msg)) = create_out_dir_nofollow(out_ancestors) {
+        eprintln!("{msg}");
+        return code;
+    }
     let data_path = out_dir.join("portal-data.json");
     let html_path = out_dir.join("index.html");
     for (p, bytes) in [(&data_path, raw_json.as_bytes()), (&html_path, html.as_bytes())] {
@@ -479,7 +428,6 @@ pub fn run_adr_site_cli_impl(
             return code;
         }
     }
-
     if emit_json {
         println!(
             "{}",
@@ -503,6 +451,156 @@ pub fn run_adr_site_cli_impl(
         );
     }
     ExitCode::from(EXIT_OK)
+}
+
+pub fn run_adr_site_cli_impl(
+    out_dir: PathBuf,
+    workspace_opt: Option<PathBuf>,
+    db_opt: Option<PathBuf>,
+    emit_json: bool,
+) -> ExitCode {
+    run_adr_site_cli_with_options(AdrSiteCliOptions {
+        out_dir,
+        workspace_opt,
+        db_opt,
+        dir_override: None,
+        vanilla: false,
+        emit_json,
+    })
+}
+
+fn assemble_portal_data(
+    constitution: Constitution,
+    collected: render::CollectedMarkdownAdrs,
+    rules: Vec<AdminRuleItem>,
+    conn_opt: Option<&rusqlite::Connection>,
+    ns: &str,
+) -> PortalData {
+    let mut by_uid: BTreeMap<String, PortalAdrItem> = BTreeMap::new();
+    let mut excluded_upper_uids: BTreeSet<String> = collected
+        .blocked_uids
+        .into_iter()
+        .map(|b| b.to_ascii_uppercase())
+        .collect();
+    for item in collected.items {
+        by_uid.insert(item.uid.clone(), item);
+    }
+    let axiom_ids_upper: BTreeSet<String> = constitution
+        .axioms
+        .iter()
+        .map(|ax| ax.id.trim().to_ascii_uppercase())
+        .collect();
+    if let Some(conn) = conn_opt
+        && let Ok(rows) = load_sqlite_portal_rows(conn, ns)
+    {
+        enforcement::merge_sqlite_portal_rows(
+            rows,
+            collected.solo_ledger_verified,
+            &mut by_uid,
+            &mut excluded_upper_uids,
+        );
+    }
+    enforcement::attach_portal_enforcement_badges(&mut by_uid, &rules);
+    let edges = collect_portal_edges(
+        conn_opt,
+        ns,
+        &by_uid,
+        &axiom_ids_upper,
+        &excluded_upper_uids,
+        collected.amendment_edges,
+    );
+    PortalData {
+        generated_at: monotonic_iso8601_utc(),
+        project_id: constitution.project_id.clone(),
+        constitution: PortalConstitution {
+            version: constitution.version,
+            project_id: constitution.project_id,
+            identity_profile: constitution.identity.profile,
+            axioms: constitution
+                .axioms
+                .into_iter()
+                .map(|ax| PortalAxiomItem {
+                    id: ax.id,
+                    statement: ax.statement,
+                    reversibility: ax.reversibility.as_str().to_string(),
+                    weight: ax.weight,
+                    review_horizon_days: ax.review_horizon_days,
+                })
+                .collect(),
+        },
+        adrs: by_uid.into_values().collect(),
+        rules,
+        edges,
+    }
+}
+
+pub fn run_adr_site_cli_with_options(opts: AdrSiteCliOptions) -> ExitCode {
+    let ws = match resolve_workspace_or_cwd(opts.workspace_opt) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("cortex adr site error: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    let out_ancestors = match validate_out_dir_readonly(&ws, &opts.out_dir) {
+        Ok(ancs) => ancs,
+        Err((code, msg)) => {
+            eprintln!("{msg}");
+            return code;
+        }
+    };
+    // Verify `policy.lock.json` BEFORE parsing `_genesis/constitution.yaml` so tampered/invalid
+    // constitution YAML fails closed with `EXIT 78` (`POLICY_TAMPER_DETECTED`), never `EXIT 64`.
+    let preverified_lock = match cortex_core::verify_policy_lock_nofollow(&ws) {
+        Ok(lock) => lock,
+        Err(msg) => {
+            eprintln!("POLICY_TAMPER_DETECTED: {msg}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
+    let constitution = match load_constitution_nofollow(&ws) {
+        Ok(Some(c)) => c,
+        Ok(None) => empty_uninitialized_constitution(),
+        Err((code, msg)) => {
+            eprintln!("{msg}");
+            return code;
+        }
+    };
+    let zero_host_touch =
+        opts.vanilla || (opts.db_opt.is_none() && !is_cortex_initialized_workspace(&ws));
+    let collected = match collect_markdown_adrs_nofollow_with_options(
+        &ws,
+        &constitution,
+        CollectSiteAdrsOptions {
+            dir_override: opts.dir_override.as_deref(),
+            vanilla: opts.vanilla,
+            probe_host_solo_pin: !zero_host_touch,
+            preverified_policy_lock: preverified_lock.as_ref(),
+        },
+    ) {
+        Ok(c) => c,
+        Err((code, msg)) => {
+            eprintln!("{msg}");
+            return code;
+        }
+    };
+    let rules = match collect_portal_rules_nofollow(&ws, collected.policy_lock.as_ref()) {
+        Ok(r) => r,
+        Err((code, msg)) => {
+            eprintln!("{msg}");
+            return code;
+        }
+    };
+    let conn_opt = match open_site_sqlite_readonly(opts.db_opt.as_deref(), zero_host_touch) {
+        Ok(c) => c,
+        Err((code, msg)) => {
+            eprintln!("{msg}");
+            return code;
+        }
+    };
+    let ns = compute_workspace_namespace_readonly(&ws);
+    let portal = assemble_portal_data(constitution, collected, rules, conn_opt.as_ref(), &ns);
+    write_portal_outputs(&opts.out_dir, &out_ancestors, &portal, opts.emit_json)
 }
 
 #[cfg(test)]
@@ -554,7 +652,7 @@ mod h11_tests {
 
         let db_path = base.join("cortex.sqlite");
         let engine = CortexEngine::open(&db_path, None, None, None, 2).expect("open engine");
-        let ws_ns = resolve_workspace_namespace(&ws, None);
+        let ws_ns = compute_workspace_namespace_readonly(&ws);
         {
             let conn = engine.cortex_pool().acquire().unwrap();
             insert_node_attested(
@@ -629,7 +727,7 @@ mod h11_tests {
 
         let db_path = base.join("cortex.sqlite");
         let engine = CortexEngine::open(&db_path, None, None, None, 2).expect("open engine");
-        let ws_ns = resolve_workspace_namespace(&ws, None);
+        let ws_ns = compute_workspace_namespace_readonly(&ws);
         {
             let conn = engine.cortex_pool().acquire().unwrap();
             let att = ApprovalAttestation::TestSynthetic {

@@ -5,14 +5,13 @@
 
 use super::AdrHealthError;
 pub(crate) use super::adr_scan::{
-    AdrReadFailure, RawAdrFile, scan_docs_adr_files_nofollow,
-    scan_external_decisions_uids_nofollow,
+    AdrReadFailure, RawAdrFile, scan_external_decisions_uids_nofollow,
+    scan_target_adr_files_nofollow,
 };
 pub(crate) use super::sqlite_ro::{OpenRoOutcome, open_sqlite_readonly_wal_safe};
+pub(crate) use crate::adr_dir_scan::path_is_secret_or_git;
 use crate::exocortex::{Constitution, ConstitutionAxiom};
-use crate::grants::{GrantTier, OperationKind, classify_raw_rel_segments_for_op};
 use crate::maintainers::MaintainersRegistry;
-use crate::path_policy_glob::RepoPathPolicy;
 use crate::policy_ratchet::{PolicyLockfile, verify_policy_lock_nofollow};
 use crate::yaml_rule_severity::{
     RuleInventoryError, WorkspaceRuleItem, scan_workspace_rule_inventory_nofollow,
@@ -49,27 +48,12 @@ pub fn is_os_sandbox_eperm_msg(msg: &str) -> bool {
     has_eperm && !has_tamper
 }
 
-/// Return `true` when `rel_path` targets any `.git` segment (at any depth) or a non-normal
-/// read-restricted secret path under `grants::tiers`.
-pub(crate) fn path_is_secret_or_git(rel_path: &str) -> bool {
-    let trimmed = rel_path.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return true;
-    }
-    let norm = trimmed.replace('\\', "/");
-    let has_git_seg = norm.split('/').any(|seg| seg.eq_ignore_ascii_case(".git"));
-    if has_git_seg {
-        return true;
-    }
-    classify_raw_rel_segments_for_op(&norm, &[], &RepoPathPolicy::empty(), OperationKind::Read)
-        != GrantTier::NormalWorkspace
-}
-
 pub(crate) struct WorkspaceContext {
     pub(crate) canon_ws_root: PathBuf,
     pub(crate) has_git: bool,
     pub(crate) shallow_repo: bool,
     pub(crate) docs_adr_present: bool,
+    pub(crate) resolved_adr_dir: Option<String>,
     pub(crate) adr_files: Vec<RawAdrFile>,
     pub(crate) external_decision_uids: HashSet<String>,
     pub(crate) external_decision_files: Vec<RawAdrFile>,
@@ -322,49 +306,17 @@ fn collect_workspace_files_walk_fallback(canon_ws_root: &Path) -> Vec<String> {
     out
 }
 
-/// Inspect workspace structure, tracked regular files, `docs/adr/`, external decision UIDs,
-/// constitution axioms, and governance lockfiles strictly read-only via `O_NOFOLLOW`.
-pub(crate) fn collect_workspace_context(
-    ws: &Path,
-    expected_euid: u32,
-    strictly_local: bool,
-) -> Result<WorkspaceContext, AdrHealthError> {
-    let abs_ws = if ws.is_absolute() {
-        ws.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| AdrHealthError::UsageOrLimit(format!("failed reading cwd: {e}")))?
-            .join(ws)
-    };
-    let ws_meta = fs::symlink_metadata(&abs_ws).map_err(|e| {
-        AdrHealthError::UsageOrLimit(format!(
-            "failed inspecting workspace `{}`: {e}",
-            abs_ws.display()
-        ))
-    })?;
-    if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() {
-        return Err(AdrHealthError::Tamper(format!(
-            "POLICY_TAMPER_DETECTED: workspace `{}` must be a real non-symlink directory",
-            abs_ws.display()
-        )));
-    }
-    // Canonicalize once so parent OS/mount symlinks strictly above `ws_root` are tolerated while
-    // every downward walk inside `canon_ws_root` enforces strict `O_NOFOLLOW`.
-    let canon_ws_root = fs::canonicalize(&abs_ws).map_err(|e| {
-        AdrHealthError::UsageOrLimit(format!("failed canonicalizing `{}`: {e}", abs_ws.display()))
-    })?;
-
+fn detect_git_topology(canon_ws_root: &Path) -> (bool, bool) {
     let dot_git = canon_ws_root.join(".git");
-    let (has_git, shallow_repo) = match fs::symlink_metadata(&dot_git) {
+    match fs::symlink_metadata(&dot_git) {
         Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
             let shallow = fs::symlink_metadata(dot_git.join("shallow")).is_ok();
             (true, shallow)
         }
         Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
-            // Linked git worktree: probe shallow status via bounded git command.
             let shallow = matches!(
                 run_git_bounded_capture(
-                    &canon_ws_root,
+                    canon_ws_root,
                     &["rev-parse", "--is-shallow-repository"],
                     Duration::from_secs(2),
                     64,
@@ -374,64 +326,16 @@ pub(crate) fn collect_workspace_context(
             (true, shallow)
         }
         _ => (false, false),
-    };
+    }
+}
 
-    let (docs_adr_present, adr_files) = scan_docs_adr_files_nofollow(&canon_ws_root, expected_euid)?;
-    let ext = scan_external_decisions_uids_nofollow(&canon_ws_root, expected_euid, strictly_local)?;
-    let mut governance_sandbox_restricted = ext.sandbox_restricted;
-
-    let LoadedPolicyAndRules { policy_lock, rules, rule_ids } = load_policy_lock_and_rules_nofollow(
-        &canon_ws_root,
-        expected_euid,
-        strictly_local,
-        &mut governance_sandbox_restricted,
-    )?;
-    let (constitution_axiom_ids, constitution_axioms) =
-        match Constitution::load_from_workspace(&canon_ws_root) {
-            Ok((c, true)) => {
-                let ids = c
-                    .axioms
-                    .iter()
-                    .map(|a| a.id.trim().to_ascii_uppercase())
-                    .filter(|id| !id.is_empty())
-                    .collect::<HashSet<_>>();
-                (ids, c.axioms)
-            }
-            Ok((_, false)) => (HashSet::new(), Vec::new()),
-            Err(e) if is_os_sandbox_eperm_io(&e) || is_os_sandbox_eperm_msg(&e.to_string()) => {
-                governance_sandbox_restricted = true;
-                (HashSet::new(), Vec::new())
-            }
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                return Err(AdrHealthError::Tamper(format!(
-                    "POLICY_TAMPER_DETECTED: {e}"
-                )));
-            }
-            Err(_) => (HashSet::new(), Vec::new()),
-        };
-
-    let maintainers = match MaintainersRegistry::load_from_workspace_nofollow(&canon_ws_root) {
-        Ok(m) => m,
-        Err(e) if is_os_sandbox_eperm_io(&e) || is_os_sandbox_eperm_msg(&e.to_string()) => {
-            governance_sandbox_restricted = true;
-            None
-        }
-        Err(e) => return Err(AdrHealthError::Tamper(e.to_string())),
-    };
-
-    let tracked_files = if has_git {
-        match collect_tracked_files_git(&canon_ws_root, expected_euid) {
-            Some(list) if !list.is_empty() => list,
-            _ => collect_workspace_files_walk_fallback(&canon_ws_root),
-        }
-    } else {
-        collect_workspace_files_walk_fallback(&canon_ws_root)
-    };
-
+fn build_tracked_dir_indices(
+    tracked_files: &[String],
+) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
     let mut tracked_top_dirs = HashSet::new();
     let mut tracked_dirs = HashSet::new();
     let mut tracked_file_stems_lower = HashSet::new();
-    for rel in &tracked_files {
+    for rel in tracked_files {
         if let Some((top, _)) = rel.split_once('/') {
             tracked_top_dirs.insert(top.to_string());
         }
@@ -449,12 +353,79 @@ pub(crate) fn collect_workspace_context(
             }
         }
     }
+    (tracked_top_dirs, tracked_dirs, tracked_file_stems_lower)
+}
+
+/// Inspect workspace structure, tracked regular files, ADR directory, external decision UIDs,
+/// constitution axioms, and governance lockfiles strictly read-only via `O_NOFOLLOW`.
+pub(crate) fn collect_workspace_context(
+    ws: &Path,
+    expected_euid: u32,
+    strictly_local: bool,
+    dir_override: Option<&Path>,
+    allow_auto_discovery: bool,
+) -> Result<WorkspaceContext, AdrHealthError> {
+    let canon_ws_root =
+        crate::adr_dir_scan::canonicalize_workspace_root_nofollow(ws).map_err(|err| match err {
+            crate::adr_dir_scan::AdrDirScanError::Tamper(m) => AdrHealthError::Tamper(m),
+            crate::adr_dir_scan::AdrDirScanError::NotFound(m)
+            | crate::adr_dir_scan::AdrDirScanError::UsageOrLimit(m)
+            | crate::adr_dir_scan::AdrDirScanError::SandboxRestricted(m) => {
+                AdrHealthError::UsageOrLimit(m)
+            }
+        })?;
+    let (has_git, shallow_repo) = detect_git_topology(&canon_ws_root);
+    let mut governance_sandbox_restricted = false;
+    // Verify `policy.lock.json`, `.cortex/rules/**`, `_genesis/constitution.yaml`, and
+    // `_genesis/maintainers.toml` BEFORE scanning `--dir` so tampering fails `EXIT 78` first.
+    let LoadedPolicyAndRules {
+        policy_lock,
+        rules,
+        rule_ids,
+    } = load_policy_lock_and_rules_nofollow(
+        &canon_ws_root,
+        expected_euid,
+        strictly_local,
+        &mut governance_sandbox_restricted,
+    )?;
+    let (constitution_axiom_ids, constitution_axioms) =
+        load_workspace_constitution_axioms(&canon_ws_root, &mut governance_sandbox_restricted)?;
+    let maintainers = match MaintainersRegistry::load_from_workspace_nofollow(&canon_ws_root) {
+        Ok(m) => m,
+        Err(e) if is_os_sandbox_eperm_io(&e) || is_os_sandbox_eperm_msg(&e.to_string()) => {
+            governance_sandbox_restricted = true;
+            None
+        }
+        Err(e) => return Err(AdrHealthError::Tamper(e.to_string())),
+    };
+
+    let (resolved_adr_dir, adr_files) = scan_target_adr_files_nofollow(
+        &canon_ws_root,
+        dir_override,
+        allow_auto_discovery,
+        expected_euid,
+    )?;
+    let docs_adr_present = resolved_adr_dir.is_some();
+    let ext = scan_external_decisions_uids_nofollow(&canon_ws_root, expected_euid, strictly_local)?;
+    governance_sandbox_restricted |= ext.sandbox_restricted;
+
+    let tracked_files = if has_git {
+        match collect_tracked_files_git(&canon_ws_root, expected_euid) {
+            Some(list) if !list.is_empty() => list,
+            _ => collect_workspace_files_walk_fallback(&canon_ws_root),
+        }
+    } else {
+        collect_workspace_files_walk_fallback(&canon_ws_root)
+    };
+    let (tracked_top_dirs, tracked_dirs, tracked_file_stems_lower) =
+        build_tracked_dir_indices(&tracked_files);
 
     Ok(WorkspaceContext {
         canon_ws_root,
         has_git,
         shallow_repo,
         docs_adr_present,
+        resolved_adr_dir,
         adr_files,
         external_decision_uids: ext.uids,
         external_decision_files: ext.raw_files,
@@ -470,6 +441,32 @@ pub(crate) fn collect_workspace_context(
         maintainers,
         governance_sandbox_restricted,
     })
+}
+
+fn load_workspace_constitution_axioms(
+    canon_ws_root: &Path,
+    governance_sandbox_restricted: &mut bool,
+) -> Result<(HashSet<String>, Vec<ConstitutionAxiom>), AdrHealthError> {
+    match Constitution::load_from_workspace(canon_ws_root) {
+        Ok((c, true)) => {
+            let ids = c
+                .axioms
+                .iter()
+                .map(|a| a.id.trim().to_ascii_uppercase())
+                .filter(|id| !id.is_empty())
+                .collect::<HashSet<_>>();
+            Ok((ids, c.axioms))
+        }
+        Ok((_, false)) => Ok((HashSet::new(), Vec::new())),
+        Err(e) if is_os_sandbox_eperm_io(&e) || is_os_sandbox_eperm_msg(&e.to_string()) => {
+            *governance_sandbox_restricted = true;
+            Ok((HashSet::new(), Vec::new()))
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Err(AdrHealthError::Tamper(format!("POLICY_TAMPER_DETECTED: {e}")))
+        }
+        Err(_) => Ok((HashSet::new(), Vec::new())),
+    }
 }
 
 fn walk_rel_nofollow(
