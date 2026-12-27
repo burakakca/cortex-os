@@ -59,29 +59,47 @@ pub(super) enum MaintainersLookup {
     Tampered(String),
 }
 
-/// Resolve base `_genesis/maintainers.toml` from `--policy-dir` (`O_NOFOLLOW`, falling back strictly
-/// on `NotFound` to `<effective_base>:_genesis/maintainers.toml`). Solo mode activates ONLY when
-/// absent (`NotFound` / `GitTreeBlobOutcome::Missing`); any symlink, non-regular object, oversize,
-/// corrupt UTF-8/TOML, or git error fails closed (`ADR-0011` §3).
-pub(super) fn load_base_maintainers_registry(
+pub(super) enum MaintainersLookupWithHash {
+    Team {
+        registry: MaintainersRegistry,
+        blake3_hex: String,
+    },
+    SoloMissing,
+    Tampered(String),
+}
+
+/// Resolve base `_genesis/maintainers.toml` alongside its raw BLAKE3 hex digest from `--policy-dir`
+/// (`O_NOFOLLOW`, falling back strictly on `NotFound` to `<effective_base>:_genesis/maintainers.toml`).
+/// Solo mode activates ONLY when absent (`NotFound` / `GitTreeBlobOutcome::Missing`); any symlinked
+/// or non-directory `_genesis`, symlink/non-regular file, oversize, corrupt UTF-8/TOML, or git error
+/// fails closed (`ADR-0011` §3).
+pub(super) fn load_base_maintainers_registry_with_hash(
     batch: &mut GitBatchBlobReader,
     policy_dir_opt: Option<&Path>,
     effective_base: &str,
-) -> MaintainersLookup {
+) -> MaintainersLookupWithHash {
     if let Some(pdir) = policy_dir_opt {
         let genesis = pdir.join("_genesis");
-        if let Ok(gmeta) = fs::symlink_metadata(&genesis)
-            && gmeta.file_type().is_symlink()
-        {
-            return MaintainersLookup::Tampered(format!(
-                "refusing symlinked `{}` inside `--policy-dir`",
-                genesis.display()
-            ));
+        match fs::symlink_metadata(&genesis) {
+            Ok(gmeta) if gmeta.file_type().is_symlink() || !gmeta.file_type().is_dir() => {
+                return MaintainersLookupWithHash::Tampered(format!(
+                    "refusing symlinked or non-directory `{}` inside `--policy-dir`",
+                    genesis.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return MaintainersLookupWithHash::Tampered(format!(
+                    "failed inspecting `{}` inside `--policy-dir`: {e}",
+                    genesis.display()
+                ));
+            }
         }
         let cand = genesis.join("maintainers.toml");
         match fs::symlink_metadata(&cand) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
-                return MaintainersLookup::Tampered(format!(
+                return MaintainersLookupWithHash::Tampered(format!(
                     "refusing symlink or non-regular `{}` inside `--policy-dir`",
                     cand.display()
                 ));
@@ -89,18 +107,21 @@ pub(super) fn load_base_maintainers_registry(
             Ok(_) => {
                 return match read_nofollow_utf8_file(&cand, 256 * 1024) {
                     Ok(raw) => match MaintainersRegistry::from_toml_str(&raw) {
-                        Ok(reg) => MaintainersLookup::Team(reg),
-                        Err(e) => MaintainersLookup::Tampered(format!(
+                        Ok(registry) => MaintainersLookupWithHash::Team {
+                            registry,
+                            blake3_hex: blake3::hash(raw.as_bytes()).to_hex().to_string(),
+                        },
+                        Err(e) => MaintainersLookupWithHash::Tampered(format!(
                             "corrupt `{}` inside `--policy-dir`: {e}",
                             cand.display()
                         )),
                     },
-                    Err((_, msg)) => MaintainersLookup::Tampered(msg),
+                    Err((_, msg)) => MaintainersLookupWithHash::Tampered(msg),
                 };
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
-                return MaintainersLookup::Tampered(format!(
+                return MaintainersLookupWithHash::Tampered(format!(
                     "failed inspecting `{}` inside `--policy-dir`: {e}",
                     cand.display()
                 ));
@@ -108,31 +129,63 @@ pub(super) fn load_base_maintainers_registry(
         }
     }
 
+    match batch.lookup_entry(effective_base, "_genesis") {
+        Ok(Some(meta)) if meta.mode != "040000" => {
+            return MaintainersLookupWithHash::Tampered(format!(
+                "`_genesis` at `{effective_base}` has non-directory mode `{}`",
+                meta.mode
+            ));
+        }
+        Err((_, reason)) => {
+            return MaintainersLookupWithHash::Tampered(format!(
+                "failed inspecting `_genesis` at `{effective_base}`: {reason}"
+            ));
+        }
+        _ => {}
+    }
+
     match batch.inspect_blob(effective_base, "_genesis/maintainers.toml", 256 * 1024) {
         GitTreeBlobOutcome::RegularUtf8(maint_toml) => {
             match MaintainersRegistry::from_toml_str(&maint_toml) {
-                Ok(reg) => MaintainersLookup::Team(reg),
-                Err(e) => MaintainersLookup::Tampered(format!(
+                Ok(registry) => MaintainersLookupWithHash::Team {
+                    registry,
+                    blake3_hex: blake3::hash(maint_toml.as_bytes()).to_hex().to_string(),
+                },
+                Err(e) => MaintainersLookupWithHash::Tampered(format!(
                     "corrupt `_genesis/maintainers.toml` at `{effective_base}`: {e}"
                 )),
             }
         }
-        GitTreeBlobOutcome::Missing => MaintainersLookup::SoloMissing,
-        GitTreeBlobOutcome::Symlink { .. } => MaintainersLookup::Tampered(format!(
+        GitTreeBlobOutcome::Missing => MaintainersLookupWithHash::SoloMissing,
+        GitTreeBlobOutcome::Symlink { .. } => MaintainersLookupWithHash::Tampered(format!(
             "`_genesis/maintainers.toml` at `{effective_base}` is a symlink"
         )),
-        GitTreeBlobOutcome::NonRegularObject { mode, .. } => MaintainersLookup::Tampered(format!(
-            "`_genesis/maintainers.toml` at `{effective_base}` has non-regular mode `{mode}`"
-        )),
-        GitTreeBlobOutcome::Oversize { size_bytes } => MaintainersLookup::Tampered(format!(
+        GitTreeBlobOutcome::NonRegularObject { mode, .. } => MaintainersLookupWithHash::Tampered(
+            format!("`_genesis/maintainers.toml` at `{effective_base}` has non-regular mode `{mode}`"),
+        ),
+        GitTreeBlobOutcome::Oversize { size_bytes } => MaintainersLookupWithHash::Tampered(format!(
             "`_genesis/maintainers.toml` at `{effective_base}` exceeds size cap ({size_bytes} bytes)"
         )),
-        GitTreeBlobOutcome::InvalidUtf8 { .. } => MaintainersLookup::Tampered(format!(
+        GitTreeBlobOutcome::InvalidUtf8 { .. } => MaintainersLookupWithHash::Tampered(format!(
             "`_genesis/maintainers.toml` at `{effective_base}` is not valid UTF-8"
         )),
-        GitTreeBlobOutcome::GitError { reason } => MaintainersLookup::Tampered(format!(
+        GitTreeBlobOutcome::GitError { reason } => MaintainersLookupWithHash::Tampered(format!(
             "failed reading `_genesis/maintainers.toml` at `{effective_base}`: {reason}"
         )),
+    }
+}
+
+/// Resolve base `_genesis/maintainers.toml` from `--policy-dir` (`O_NOFOLLOW`, falling back strictly
+/// on `NotFound` to `<effective_base>:_genesis/maintainers.toml`).
+pub(super) fn load_base_maintainers_registry(
+    batch: &mut GitBatchBlobReader,
+    policy_dir_opt: Option<&Path>,
+    effective_base: &str,
+) -> MaintainersLookup {
+    match load_base_maintainers_registry_with_hash(batch, policy_dir_opt, effective_base) {
+        MaintainersLookupWithHash::Team { registry, .. } => MaintainersLookup::Team(registry),
+        MaintainersLookupWithHash::SoloMissing => MaintainersLookup::SoloMissing,
+        MaintainersLookupWithHash::Tampered(msg) => MaintainersLookup::Tampered(msg),
     }
 }
 
@@ -284,6 +337,7 @@ pub(super) struct LoadedPolicyLocks {
     pub(super) active_policy_lock: Option<PolicyLockfile>,
     pub(super) base_lock_err: Option<String>,
     pub(super) workspace_lock_err: Option<String>,
+    pub(super) lock_anomaly_detected: bool,
 }
 
 /// Inspect `<policy_dir>` / `<effective_base>`, `<head_oid>`, and working-tree `policy.lock.json`,
@@ -301,6 +355,7 @@ pub(super) fn load_diff_policy_locks(
     let mut head_policy_lock = None;
     let mut base_lock_err = None;
     let mut base_raw_opt: Option<String> = None;
+    let mut lock_anomaly_detected = false;
 
     if let Some(pdir) = policy_dir {
         match read_policy_dir_lock_raw(pdir) {
@@ -351,18 +406,31 @@ pub(super) fn load_diff_policy_locks(
                     cortex_core::verify_policy_lock_str_canonical(&head_lock_raw)
                 {
                     head_policy_lock = Some(verified_head);
+                } else {
+                    lock_anomaly_detected = true;
                 }
             }
             _ => {
                 tampered.insert(POLICY_LOCK_FILENAME.to_string());
+                lock_anomaly_detected = true;
             }
         }
-    } else if !base_had_policy_lock
-        && let GitTreeBlobOutcome::RegularUtf8(head_lock_raw) =
-            batch_reader.inspect_blob(head_oid, POLICY_LOCK_FILENAME, MAX_POLICY_LOCK_BYTES)
-        && let Ok(verified_head) = cortex_core::verify_policy_lock_str_canonical(&head_lock_raw)
-    {
-        head_policy_lock = Some(verified_head);
+    } else if !base_had_policy_lock {
+        match batch_reader.inspect_blob(head_oid, POLICY_LOCK_FILENAME, MAX_POLICY_LOCK_BYTES) {
+            GitTreeBlobOutcome::Missing => {}
+            GitTreeBlobOutcome::RegularUtf8(head_lock_raw) => {
+                if let Ok(verified_head) =
+                    cortex_core::verify_policy_lock_str_canonical(&head_lock_raw)
+                {
+                    head_policy_lock = Some(verified_head);
+                } else {
+                    lock_anomaly_detected = true;
+                }
+            }
+            _ => {
+                lock_anomaly_detected = true;
+            }
+        }
     }
 
     let mut active_policy_lock = None;
@@ -374,6 +442,7 @@ pub(super) fn load_diff_policy_locks(
         Ok(None) => {
             if base_had_policy_lock {
                 tampered.insert(POLICY_LOCK_FILENAME.to_string());
+                lock_anomaly_detected = true;
             }
         }
         Err(lock_err) => {
@@ -388,6 +457,7 @@ pub(super) fn load_diff_policy_locks(
         active_policy_lock,
         base_lock_err,
         workspace_lock_err,
+        lock_anomaly_detected,
     }
 }
 
@@ -398,6 +468,7 @@ pub(super) struct ResolveDiffPolicyLockInput<'a> {
     pub(super) head_is_tree: bool,
     pub(super) policy_approved: bool,
     pub(super) policy_dir: Option<&'a Path>,
+    pub(super) egress_env_strictly_local: bool,
 }
 
 /// Collect all monotonic ratchet downgrade violations between `base_lock` and `cand_lock`,
@@ -448,6 +519,67 @@ pub(super) struct ResolvedPolicyLocks {
     pub(super) base_policy_lock: Option<PolicyLockfile>,
     pub(super) active_policy_lock: Option<PolicyLockfile>,
     pub(super) policy_warnings: Vec<String>,
+    pub(super) suppress_adr_enrichment: bool,
+}
+
+pub(crate) fn env_egress_is_strictly_local() -> bool {
+    std::env::var("CORTEX_EGRESS_MODE")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("strictly_local"))
+}
+
+fn compute_suppress_adr_enrichment(
+    locks: &LoadedPolicyLocks,
+    egress_env_strictly_local: bool,
+) -> bool {
+    if locks.base_lock_err.is_some()
+        || locks.workspace_lock_err.is_some()
+        || locks.lock_anomaly_detected
+        || egress_env_strictly_local
+    {
+        return true;
+    }
+    for lock in [
+        locks.base_policy_lock.as_ref(),
+        locks.head_policy_lock.as_ref(),
+        locks.active_policy_lock.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match cortex_core::policy_lock_egress_strictly_local(lock) {
+            Ok(true) | Err(_) => return true,
+            Ok(false) => {}
+        }
+    }
+    false
+}
+
+fn verify_workspace_required_axioms_pair(
+    workspace: &Path,
+    effective_policy_lock: Option<&PolicyLockfile>,
+    active_policy_lock: Option<&PolicyLockfile>,
+) -> Result<(), (u8, &'static str, String)> {
+    if let Some(lock) = effective_policy_lock
+        && let Err(msg) = verify_required_axioms_on_workspace(workspace, lock)
+    {
+        return Err((
+            POLICY_TAMPER_DETECTED,
+            CanonicalExitCode::PolicyTamperDetected.symbol(),
+            msg,
+        ));
+    }
+    if let Some(wt_lock) = active_policy_lock
+        && effective_policy_lock.is_none_or(|eff| eff.lock_blake3 != wt_lock.lock_blake3)
+        && let Err(msg) = verify_required_axioms_on_workspace(workspace, wt_lock)
+    {
+        return Err((
+            POLICY_TAMPER_DETECTED,
+            CanonicalExitCode::PolicyTamperDetected.symbol(),
+            msg,
+        ));
+    }
+    Ok(())
 }
 
 pub(super) type ResolvePolicyLockResult =
@@ -572,6 +704,8 @@ pub(super) fn verify_and_resolve_effective_policy_lock(
         }
     }
 
+    let suppress_adr_enrichment =
+        compute_suppress_adr_enrichment(&locks, input.egress_env_strictly_local);
     if !input.policy_approved
         && !ratchet_quorum_verified
         && let Some(lock_err) = locks.workspace_lock_err.or(locks.base_lock_err)
@@ -618,27 +752,11 @@ pub(super) fn verify_and_resolve_effective_policy_lock(
     };
 
     if !input.policy_approved {
-        if let Some(lock) = effective_policy_lock.as_ref()
-            && let Err(msg) = verify_required_axioms_on_workspace(input.workspace, lock)
-        {
-            return Err((
-                POLICY_TAMPER_DETECTED,
-                CanonicalExitCode::PolicyTamperDetected.symbol(),
-                msg,
-            ));
-        }
-        if let Some(wt_lock) = active_policy_lock.as_ref()
-            && effective_policy_lock
-                .as_ref()
-                .is_none_or(|eff| eff.lock_blake3 != wt_lock.lock_blake3)
-            && let Err(msg) = verify_required_axioms_on_workspace(input.workspace, wt_lock)
-        {
-            return Err((
-                POLICY_TAMPER_DETECTED,
-                CanonicalExitCode::PolicyTamperDetected.symbol(),
-                msg,
-            ));
-        }
+        verify_workspace_required_axioms_pair(
+            input.workspace,
+            effective_policy_lock.as_ref(),
+            active_policy_lock.as_ref(),
+        )?;
     }
 
     Ok(ResolvedPolicyLocks {
@@ -646,5 +764,6 @@ pub(super) fn verify_and_resolve_effective_policy_lock(
         base_policy_lock,
         active_policy_lock,
         policy_warnings,
+        suppress_adr_enrichment,
     })
 }

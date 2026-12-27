@@ -34,6 +34,7 @@ pub(crate) struct LoopAttemptCtx<'a> {
     pub(crate) initial_orch_policy: &'a RepoPathPolicy,
     pub(crate) ignored_baseline: &'a BTreeMap<String, String>,
     pub(crate) secret_sanitizer: &'a SecretEnvSanitizer,
+    pub(crate) strictly_local: bool,
 }
 
 impl LoopAttemptCtx<'_> {
@@ -268,21 +269,13 @@ impl LoopAttemptCtx<'_> {
             workspace: self.canon_workspace.to_path_buf(),
             tier: self.ci_tier,
             base: Some(self.task_base_oid.to_string()),
-            head: None,
             head_tree: Some(snap_tree_oid.clone()),
-            policy_dir: None,
-            rename_map: None,
             base_scip: self.opts.base_scip.clone(),
             head_scip: self.opts.head_scip.clone(),
-            no_ignore: true,
-            policy_approved: false,
-            suppression_approved: false,
-            sarif_out: None,
-            ci_ephemeral: false,
             offline: true,
             skip_worktree_ignored_probe: true,
-            json: false,
-            heavy_inits: 0,
+            force_strictly_local: self.strictly_local,
+            egress_env_override: Some(self.strictly_local),
             ..CiCheckOptions::default()
         });
 

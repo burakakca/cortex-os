@@ -18,11 +18,18 @@
 
 #![forbid(unsafe_code)]
 
+mod adr_help;
 mod rule_help;
 mod uri;
 
+pub use adr_help::{
+    MAX_SARIF_ADR_PATH_CHARS, MAX_SARIF_ADR_TITLE_CHARS, SarifAdrAttribution,
+    SarifReportingDescriptorProperties, escape_sarif_markdown_text, normalize_enforced_adrs,
+    sanitize_sarif_adr_path, sanitize_sarif_adr_title,
+};
 pub use rule_help::{
-    SarifRuleMetadata, collect_tier1_sarif_rule_metadata, collect_tier2_sarif_rule_metadata,
+    SarifRuleMetadata, apply_rule_adr_attributions_to_metadata,
+    collect_tier1_sarif_rule_metadata, collect_tier2_sarif_rule_metadata,
 };
 pub use uri::{decode_sarif_artifact_uri_to_rel_path, normalize_sarif_artifact_uri};
 
@@ -104,6 +111,8 @@ pub struct SarifReportingDescriptor {
         default
     )]
     pub default_configuration: Option<SarifReportingConfiguration>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub properties: Option<SarifReportingDescriptorProperties>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1278,5 +1287,212 @@ mod tests {
             assert_eq!(reg.start_column, Some(4));
             assert_eq!(reg.end_column, None);
         }
+    }
+
+    #[test]
+    fn sarif_enforced_adrs_escaping_inline_code_properties_and_fingerprint_stability() {
+        let viol_t1 = AstRuleViolation {
+            rule_id: "no-raw-sql".to_string(),
+            severity: "error".to_string(),
+            message: "Raw SQL forbidden".to_string(),
+            file_path: "src/db.rs".to_string(),
+            start_line: 12,
+            start_col: 5,
+            end_line: 12,
+            end_col: 28,
+            matched_snippet: "raw_sql_query(q)".to_string(),
+            enclosing_function: Some("run_query".to_string()),
+        };
+        let viol_t2 = ScipAssertionViolation {
+            rule_id: "api-must-auth".to_string(),
+            severity: "error".to_string(),
+            kind: ScipAssertionViolationKind::MissingMustReachAny,
+            entrypoint_file: "src/api.rs".to_string(),
+            entrypoint_symbol: "handle_req".to_string(),
+            entrypoint_line: 20,
+            message: "missing auth".to_string(),
+            witness_path: Vec::new(),
+            is_new_in_head: true,
+        };
+
+        // Baseline fingerprints without `enforced_adrs` AND omission of `properties` key.
+        let baseline_log = build_combined_sarif_log_with_metadata(
+            "cortex-ci-check",
+            std::slice::from_ref(&viol_t1),
+            &[],
+            std::slice::from_ref(&viol_t2),
+            &[],
+            &BTreeMap::new(),
+        );
+        let baseline_json: serde_json::Value =
+            serde_json::from_str(&render_sarif_json_pretty(&baseline_log).unwrap()).unwrap();
+        assert!(
+            baseline_json["runs"][0]["tool"]["driver"]["rules"][0]
+                .get("properties")
+                .is_none(),
+            "rules without enforces: must omit `properties` completely"
+        );
+
+        // Duplicate rule IDs union & deduplicate `enforces:` up to 32 UIDs.
+        let dup_rules = load_ast_rules_from_yaml_str(
+            "id: wrap\nrules:\n  - id: no-raw-sql\n    language: Rust\n    severity: error\n    enforces: [ADR-0003]\n    message: m1\n    rule:\n      pattern: raw_sql_query($$$A)\n  - id: no-raw-sql\n    language: Rust\n    severity: error\n    enforces: [ADR-0001, ADR-0003]\n    message: m2\n    rule:\n      pattern: query_raw($$$A)\n",
+            "dup.yml",
+        )
+        .unwrap();
+        let mut meta = collect_tier1_sarif_rule_metadata(&dup_rules);
+        let merged_uids: Vec<&str> = meta["no-raw-sql"]
+            .enforced_adrs
+            .iter()
+            .map(|a| a.uid.as_str())
+            .collect();
+        assert_eq!(merged_uids, vec!["ADR-0001", "ADR-0003"]);
+
+        let scip_dups = vec![
+            ScipPathAssertionRule {
+                id: "api-must-auth".to_string(),
+                rule_type: "scip_path_assertion".to_string(),
+                severity: "error".to_string(),
+                message: Some("m".to_string()),
+                entrypoints: vec![],
+                must_reach_any: vec![],
+                must_not_reach: vec![],
+                follow_implementations: true,
+                max_hops: 4,
+                edge_kinds: vec![],
+                enforces: vec!["ADR-0010".to_string()],
+            },
+            ScipPathAssertionRule {
+                id: "api-must-auth".to_string(),
+                rule_type: "scip_path_assertion".to_string(),
+                severity: "error".to_string(),
+                message: Some("m".to_string()),
+                entrypoints: vec![],
+                must_reach_any: vec![],
+                must_not_reach: vec![],
+                follow_implementations: true,
+                max_hops: 4,
+                edge_kinds: vec![],
+                enforces: vec!["AX-001".to_string(), "ADR-0010".to_string()],
+            },
+        ];
+        meta.extend(collect_tier2_sarif_rule_metadata(&scip_dups));
+        let scip_uids: Vec<&str> = meta["api-must-auth"]
+            .enforced_adrs
+            .iter()
+            .map(|a| a.uid.as_str())
+            .collect();
+        assert_eq!(scip_uids, vec!["ADR-0010", "AX-001"]);
+
+        // Overlay adversarial Markdown/bidi title & valid/invalid paths.
+        let attrs = BTreeMap::from([
+            (
+                "no-raw-sql".to_string(),
+                vec![
+                    SarifAdrAttribution {
+                        uid: "ADR-0003".to_string(),
+                        title: Some(
+                            "Click [evil](https://evil.test) <script>`code`\r\n\u{202E}\u{200B}\x1b[31m *bold* #h"
+                                .to_string(),
+                        ),
+                        path: Some("docs/adr/ADR-0003-safe.md".to_string()),
+                    },
+                    SarifAdrAttribution {
+                        uid: "ADR-9999".to_string(),
+                        title: None,
+                        path: Some("../escape.md".to_string()),
+                    },
+                ],
+            ),
+            (
+                "api-must-auth".to_string(),
+                vec![SarifAdrAttribution {
+                    uid: "AX-001".to_string(),
+                    title: Some("Fail closed on SQL boundaries".to_string()),
+                    path: Some("_genesis/constitution.yaml".to_string()),
+                }],
+            ),
+        ]);
+        apply_rule_adr_attributions_to_metadata(&mut meta, &attrs);
+
+        let enriched_log = build_combined_sarif_log_with_metadata(
+            "cortex-ci-check",
+            std::slice::from_ref(&viol_t1),
+            &[],
+            std::slice::from_ref(&viol_t2),
+            &[],
+            &meta,
+        );
+        // Fingerprints remain bit-identical.
+        for i in 0..2 {
+            assert_eq!(
+                baseline_log.runs[0].results[i].partial_fingerprints,
+                enriched_log.runs[0].results[i].partial_fingerprints,
+                "enforcedAdrs attribution must never alter cortex/v1 fingerprints"
+            );
+        }
+
+        let t1_desc = &enriched_log.runs[0].tool.driver.rules[0];
+        let t1_props = t1_desc.properties.as_ref().expect("properties emitted");
+        assert_eq!(t1_props.enforced_adrs.len(), 2);
+        assert_eq!(t1_props.enforced_adrs[0].uid, "ADR-0003");
+        let clean_title = t1_props.enforced_adrs[0].title.as_deref().unwrap();
+        assert!(!clean_title.contains('\r') && !clean_title.contains('\n'));
+        assert!(!clean_title.contains('\u{202E}') && !clean_title.contains('\u{200B}'));
+        assert!(!clean_title.contains('\x1b'));
+        assert_eq!(
+            t1_props.enforced_adrs[1],
+            SarifAdrAttribution {
+                uid: "ADR-9999".to_string(),
+                title: None,
+                path: None,
+            },
+            "unsafe traversal path must be dropped fail-closed"
+        );
+
+        let t1_md = t1_desc.help.as_ref().unwrap().markdown.as_deref().unwrap();
+        assert!(t1_md.contains("### Governing ADRs"));
+        assert!(t1_md.contains(r"\[evil\]\(https://evil.test\)"));
+        assert!(t1_md.contains(r"\<script\>\`code\`"));
+        assert!(t1_md.contains("(`docs/adr/ADR-0003-safe.md`)"));
+        assert!(!t1_md.contains("[docs/adr/"));
+        assert!(!t1_md.contains("](docs/adr/"));
+
+        let t2_desc = &enriched_log.runs[0].tool.driver.rules[1];
+        let t2_md = t2_desc.help.as_ref().unwrap().markdown.as_deref().unwrap();
+        assert!(t2_md.contains("`AX-001` — Fail closed on SQL boundaries (`_genesis/constitution.yaml`)"));
+
+        // Path validator rejects traversal, leading slash, backslash, schemes, control/bidi/tags, and non-ADR paths.
+        for bad in [
+            "",
+            "/docs/adr/ADR-0001.md",
+            "docs/adr/../secret.md",
+            "docs/adr\\ADR-0001.md",
+            "https://example.com/ADR-0001.md",
+            "docs/adr/ADR-0001.txt",
+            "_cortex/decisions/ADR-0001.md",
+            "docs/adr/ADR-\u{202E}0001.md",
+            "docs/adr/ADR-\u{00AD}0001.md",
+            "docs/adr/ADR-\u{E0041}0001.md",
+            "docs/adr/ADR-\t0001.md",
+            "\ndocs/adr/ADR-0001.md",
+            "docs/adr/ADR-0001.md\r",
+        ] {
+            assert!(
+                sanitize_sarif_adr_path(bad).is_none(),
+                "expected invalid path `{bad}` to be rejected"
+            );
+        }
+        assert_eq!(
+            sanitize_sarif_adr_title("Safe\u{00AD}Title\u{E0001}\u{E007F}!").as_deref(),
+            Some("SafeTitle!")
+        );
+        assert_eq!(
+            sanitize_sarif_adr_path("_genesis/constitution.yaml").as_deref(),
+            Some("_genesis/constitution.yaml")
+        );
+        assert_eq!(
+            sanitize_sarif_adr_path("docs/adr/nested/ADR-0001.md").as_deref(),
+            Some("docs/adr/nested/ADR-0001.md")
+        );
     }
 }

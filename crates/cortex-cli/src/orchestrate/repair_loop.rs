@@ -7,18 +7,70 @@ use super::agent_presets::MAX_ORCHESTRATE_FEEDBACK_BYTES;
 use super::barrier::LoopAttemptCtx;
 use super::checkpoint::OrchestrateResumeCheckpoint;
 use super::runners::{invoke_isolated_shell_cmd, truncate_utf8_bytes};
-use super::sarif_repair::{format_sarif_repair_feedback, parse_sarif_findings_for_repair};
+use super::sarif_repair::{format_sarif_repair_feedback_scoped, parse_sarif_findings_for_repair};
 use super::secret_proxy::SecretEnvSanitizer;
 use super::session_prepare::PreparedSandboxSession;
 use super::{
     OrchestrateAttemptRecord, OrchestrateOptions, OrchestrateReport, format_ci_feedback,
     quarantine_subagent_candidates,
 };
+use crate::ci_check::policy_lock::env_egress_is_strictly_local;
 use crate::exit_codes::{
     CORTEX_ERR_SANDBOX_UNAVAILABLE, CORTEX_ERR_SHALLOW_REPO, CanonicalExitCode, EXIT_OK,
     NEEDS_HUMAN_INTERVENTION, POLICY_TAMPER_DETECTED,
 };
 use crate::xml_envelope::generate_csprng_nonce_128;
+
+#[allow(clippy::result_large_err)]
+pub(super) fn build_initial_sarif_feedback_with_env(
+    opts: &OrchestrateOptions,
+    session: &PreparedSandboxSession,
+    secret_sanitizer: &SecretEnvSanitizer,
+    env_strictly_local: bool,
+) -> Result<String, OrchestrateReport> {
+    let Some(ref sarif_path) = opts.from_sarif else {
+        return Ok(String::new());
+    };
+    let findings = match parse_sarif_findings_for_repair(sarif_path) {
+        Ok(f) => f,
+        Err(msg) => {
+            let code = if msg.contains("symlink") || msg.contains("POLICY_TAMPER") {
+                POLICY_TAMPER_DETECTED
+            } else {
+                CORTEX_ERR_SHALLOW_REPO
+            };
+            return Err(OrchestrateReport::fail(
+                session.runner_kind.as_str(),
+                session.trace_id.clone(),
+                session.task_base_oid.clone(),
+                session.max_attempts,
+                session.staged_srt.expected_sha256.clone(),
+                0,
+                code,
+                "SARIF_REPAIR_INPUT_ERROR",
+                secret_sanitizer.redact_secrets_in_text(&msg),
+            ));
+        }
+    };
+    let raw_sarif_feedback =
+        format_sarif_repair_feedback_scoped(&findings, session.strictly_local || env_strictly_local);
+    let redacted = secret_sanitizer.redact_secrets_in_text(&raw_sarif_feedback);
+    Ok(truncate_utf8_bytes(&redacted, MAX_ORCHESTRATE_FEEDBACK_BYTES).to_string())
+}
+
+#[allow(clippy::result_large_err)]
+pub(super) fn build_initial_sarif_feedback(
+    opts: &OrchestrateOptions,
+    session: &PreparedSandboxSession,
+    secret_sanitizer: &SecretEnvSanitizer,
+) -> Result<String, OrchestrateReport> {
+    build_initial_sarif_feedback_with_env(
+        opts,
+        session,
+        secret_sanitizer,
+        env_egress_is_strictly_local(),
+    )
+}
 
 pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> OrchestrateReport {
     // Fail-closed ON (`#17`, `L14`): explicitly reject `--redact-secrets=false` with `EXIT 64`
@@ -64,36 +116,14 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
         initial_orch_policy: &session.initial_orch_policy,
         ignored_baseline: &session.ignored_baseline,
         secret_sanitizer: &secret_sanitizer,
+        strictly_local: session.strictly_local || env_egress_is_strictly_local(),
     };
 
-    let initial_sarif_feedback = if let Some(ref sarif_path) = opts.from_sarif {
-        let findings = match parse_sarif_findings_for_repair(sarif_path) {
-            Ok(f) => f,
-            Err(msg) => {
-                let code = if msg.contains("symlink") || msg.contains("POLICY_TAMPER") {
-                    POLICY_TAMPER_DETECTED
-                } else {
-                    CORTEX_ERR_SHALLOW_REPO
-                };
-                return OrchestrateReport::fail(
-                    session.runner_kind.as_str(),
-                    session.trace_id.clone(),
-                    session.task_base_oid.clone(),
-                    session.max_attempts,
-                    session.staged_srt.expected_sha256.clone(),
-                    0,
-                    code,
-                    "SARIF_REPAIR_INPUT_ERROR",
-                    secret_sanitizer.redact_secrets_in_text(&msg),
-                );
-            }
+    let initial_sarif_feedback =
+        match build_initial_sarif_feedback(opts, &session, &secret_sanitizer) {
+            Ok(text) => text,
+            Err(report) => return report,
         };
-        let raw_sarif_feedback = format_sarif_repair_feedback(&findings);
-        let redacted = secret_sanitizer.redact_secrets_in_text(&raw_sarif_feedback);
-        truncate_utf8_bytes(&redacted, MAX_ORCHESTRATE_FEEDBACK_BYTES).to_string()
-    } else {
-        String::new()
-    };
 
     let mut attempt_history = Vec::new();
     let resume_prev_feedback = session
@@ -182,7 +212,7 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
             &last_feedback,
             (!initial_sarif_feedback.is_empty()).then_some(initial_sarif_feedback.as_str()),
             Some(&secret_sanitizer),
-            session.strictly_local,
+            ctx.strictly_local,
             session.disable_opencode_share,
         ) {
             Ok(res) => res,
@@ -232,7 +262,7 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
             ));
         }
         if ci_report.exit_code != EXIT_OK {
-            mechanical_reasons.push(format_ci_feedback(&ci_report));
+            mechanical_reasons.push(format_ci_feedback(&ci_report, ctx.strictly_local));
         }
 
         let mut test_exit_opt = None;
@@ -256,7 +286,7 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
                 "",
                 None,
                 Some(&secret_sanitizer),
-                session.strictly_local,
+                ctx.strictly_local,
                 session.disable_opencode_share,
             ) {
                 Ok(tres) => {
@@ -309,7 +339,7 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
             if post_test_ci.exit_code != EXIT_OK {
                 mechanical_reasons.push(format!(
                     "post-test ci-check failed: {}",
-                    format_ci_feedback(&post_test_ci)
+                    format_ci_feedback(&post_test_ci, ctx.strictly_local)
                 ));
             }
         }

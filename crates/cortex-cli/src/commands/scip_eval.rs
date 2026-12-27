@@ -5,7 +5,8 @@
 pub use super::scip_critic_cmd::{run_critic_cli, run_scip_cli};
 
 use super::common::{resolve_home_dir_opt, resolve_workspace_or_cwd};
-use crate::ci_check::{execute_ci_check, CiCheckOptions};
+use crate::ci_check::adr_attribution::format_rule_adr_attribution_suffix;
+use crate::ci_check::{CiCheckOptions, execute_ci_check};
 use crate::cli::{CiCheckArgs, EvalArgs, OrchestrateArgs};
 use crate::eval_cmd::run_full_evaluation_with_suite;
 use crate::eval_quality::{run_quality_eval_suites, EvalSuiteFilter, QualityEvalSuitesReport};
@@ -139,6 +140,8 @@ pub fn run_ci_check_cli(args: CiCheckArgs, heavy_gate: &SubcommandLazyResource<(
         ci_ephemeral: args.ci_ephemeral,
         offline: args.offline,
         skip_worktree_ignored_probe: args.skip_worktree_ignored_probe,
+        force_strictly_local: false,
+        egress_env_override: None,
         json: args.json,
         heavy_inits: heavy_gate.init_call_count(),
     });
@@ -155,9 +158,11 @@ pub fn run_ci_check_cli(args: CiCheckArgs, heavy_gate: &SubcommandLazyResource<(
         eprintln!("WARNING: {}", mv.warning_message);
     }
     for v in &report.tier1_advisory_violations {
+        let adr_suffix =
+            format_rule_adr_attribution_suffix(&report.rule_adr_attributions, &v.rule_id, false);
         eprintln!(
-            "WARNING: [{} / {}] {}:{}:{}: {}",
-            v.rule_id, v.severity, v.file_path, v.start_line, v.start_col, v.message
+            "WARNING: [{} / {}] {}:{}:{}: {}{}",
+            v.rule_id, v.severity, v.file_path, v.start_line, v.start_col, v.message, adr_suffix
         );
     }
     if args.json {
@@ -177,10 +182,26 @@ pub fn run_ci_check_cli(args: CiCheckArgs, heavy_gate: &SubcommandLazyResource<(
             eprintln!("{msg}");
         }
         for v in &report.tier1_blocking_violations {
-            eprintln!("  - [{} / {}] {}:{}:{}: {}", v.rule_id, v.severity, v.file_path, v.start_line, v.start_col, v.message);
+            let adr_suffix = format_rule_adr_attribution_suffix(
+                &report.rule_adr_attributions,
+                &v.rule_id,
+                false,
+            );
+            eprintln!(
+                "  - [{} / {}] {}:{}:{}: {}{}",
+                v.rule_id, v.severity, v.file_path, v.start_line, v.start_col, v.message, adr_suffix
+            );
         }
         for sv in &report.tier2_blocking_violations {
-            eprintln!("  - [{} / {}] {}:{}: {}", sv.rule_id, sv.severity, sv.entrypoint_file, sv.entrypoint_line, sv.message);
+            let adr_suffix = format_rule_adr_attribution_suffix(
+                &report.rule_adr_attributions,
+                &sv.rule_id,
+                false,
+            );
+            eprintln!(
+                "  - [{} / {}] {}:{}: {}{}",
+                sv.rule_id, sv.severity, sv.entrypoint_file, sv.entrypoint_line, sv.message, adr_suffix
+            );
         }
     }
     ExitCode::from(report.exit_code)

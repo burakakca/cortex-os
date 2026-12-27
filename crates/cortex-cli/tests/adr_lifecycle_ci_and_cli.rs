@@ -165,6 +165,8 @@ fn ci_opts(ws: &Path, base: Option<&str>, head: Option<&str>, head_tree: Option<
         ci_ephemeral: false,
         offline: true,
         skip_worktree_ignored_probe: false,
+        force_strictly_local: false,
+        egress_env_override: None,
         json: true,
         heavy_inits: 0,
     }

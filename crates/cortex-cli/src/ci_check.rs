@@ -24,6 +24,7 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod adr_attribution;
 pub mod adr_lifecycle;
 mod adr_lifecycle_git;
 pub(crate) mod git_batch;
@@ -53,13 +54,14 @@ use crate::exit_codes::{
     CORTEX_ERR_SHALLOW_REPO, CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK,
     POLICY_TAMPER_DETECTED, SUPPRESSION_BYPASS_REQUIRES_APPROVAL,
 };
+use adr_attribution::{
+    DiffAttributionCtx, populate_tier1_attribution_and_sarif, populate_tier2_attribution_and_sarif,
+};
 use cortex_core::{
     AstRuleViolation, DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES,
     DEFAULT_MIN_NORMALIZED_TOKENS, MIN_RENAME_JACCARD, MovedSymbolCandidate, POLICY_LOCK_FILENAME,
-    PolicyLockfile, RepoPathPolicy, ScipAssertionViolation, Tier1AstDiffConfig,
-    build_combined_sarif_log_with_metadata, collect_tier1_sarif_rule_metadata,
-    collect_tier2_sarif_rule_metadata, evaluate_scip_assertions_diff_with_changed_files,
-    parse_git_rename_map_tsv,
+    PolicyLockfile, RepoPathPolicy, SarifAdrAttribution, ScipAssertionViolation,
+    Tier1AstDiffConfig, evaluate_scip_assertions_diff_with_changed_files, parse_git_rename_map_tsv,
 };
 use git_batch::{
     DiffFileKind, collect_diff_entries_and_renames, ensure_non_shallow_git_repo,
@@ -75,7 +77,6 @@ use protected::{
     collect_gitignored_protected_paths_in_worktree_with_policy, collect_unborn_quarantine_warnings,
     format_suppression_bypass_error, read_nofollow_utf8_file, scan_added_suppression_lines,
     scan_unborn_worktree_suppressions, verify_policy_dir_no_intermediate_symlink,
-    write_sarif_checked,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -693,27 +694,17 @@ fn execute_unborn_head_ci_check(
         report.tier1_blocking_violations = blocking;
         report.tier1_advisory_violations = advisory;
 
-        if let Some(ref sarif_path) = opts.sarif_out {
-            let sarif_violations = combine_tier1_sarif_violations(
-                &report.tier1_blocking_violations,
-                &report.tier1_advisory_violations,
-            );
-            let rule_meta = collect_tier1_sarif_rule_metadata(&ast_rules);
-            let log = build_combined_sarif_log_with_metadata(
-                "cortex-ci-tier1",
-                &sarif_violations,
-                &[],
-                &[],
-                &report.custom_tier2a_audit_paths,
-                &rule_meta,
-            );
-            if let Err((code, msg)) = write_sarif_checked(sarif_path, &opts.workspace, &log) {
-                let sym = CanonicalExitCode::from_u8(code)
-                    .map(CanonicalExitCode::symbol)
-                    .unwrap_or("CI_ERROR");
-                return report.fail_with(code, sym, msg);
-            }
-            report.sarif_out_path = Some(sarif_path.display().to_string());
+        if let Err((code, msg)) = populate_tier1_attribution_and_sarif(
+            batch_reader,
+            opts,
+            &ast_rules,
+            None,
+            &mut report,
+        ) {
+            let sym = CanonicalExitCode::from_u8(code)
+                .map(CanonicalExitCode::symbol)
+                .unwrap_or("CI_ERROR");
+            return report.fail_with(code, sym, msg);
         }
 
         if !report.tier1_blocking_violations.is_empty() {
@@ -816,23 +807,17 @@ fn execute_unborn_head_ci_check(
         .into_iter()
         .filter(|v| severity_rank_fail_closed(&v.severity) >= 3)
         .collect();
-    if let Some(ref sarif_path) = opts.sarif_out {
-        let rule_meta = collect_tier2_sarif_rule_metadata(&scip_rules);
-        let sarif_log = build_combined_sarif_log_with_metadata(
-            "cortex-ci-tier2",
-            &[],
-            &[],
-            &report.tier2_blocking_violations,
-            &report.custom_tier2a_audit_paths,
-            &rule_meta,
-        );
-        if let Err((code, msg)) = write_sarif_checked(sarif_path, &opts.workspace, &sarif_log) {
-            let sym = CanonicalExitCode::from_u8(code)
-                .map(CanonicalExitCode::symbol)
-                .unwrap_or("CI_ERROR");
-            return report.fail_with(code, sym, msg);
-        }
-        report.sarif_out_path = Some(sarif_path.display().to_string());
+    if let Err((code, msg)) = populate_tier2_attribution_and_sarif(
+        batch_reader,
+        opts,
+        &scip_rules,
+        None,
+        &mut report,
+    ) {
+        let sym = CanonicalExitCode::from_u8(code)
+            .map(CanonicalExitCode::symbol)
+            .unwrap_or("CI_ERROR");
+        return report.fail_with(code, sym, msg);
     }
     if !report.tier2_blocking_violations.is_empty() {
         let count = report.tier2_blocking_violations.len();
@@ -874,6 +859,8 @@ pub struct CiCheckOptions {
     pub ci_ephemeral: bool,
     pub offline: bool,
     pub skip_worktree_ignored_probe: bool,
+    pub force_strictly_local: bool,
+    pub egress_env_override: Option<bool>,
     pub json: bool,
     pub heavy_inits: usize,
 }
@@ -902,6 +889,8 @@ impl Default for CiCheckOptions {
             ci_ephemeral: false,
             offline: false,
             skip_worktree_ignored_probe: false,
+            force_strictly_local: false,
+            egress_env_override: None,
             json: false,
             heavy_inits: 0,
         }
@@ -942,6 +931,8 @@ pub struct CiCheckReport {
     pub skipped_unrelated_files: Vec<String>,
     pub tier2_blocking_violations: Vec<ScipAssertionViolation>,
     pub tier2_preexisting_count: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rule_adr_attributions: BTreeMap<String, Vec<SarifAdrAttribution>>,
     pub sarif_out_path: Option<String>,
     pub heavy_inits: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -976,6 +967,7 @@ impl CiCheckReport {
             skipped_unrelated_files: Vec::new(),
             tier2_blocking_violations: Vec::new(),
             tier2_preexisting_count: 0,
+            rule_adr_attributions: BTreeMap::new(),
             sarif_out_path: None,
             heavy_inits,
             error_symbol: None,
@@ -1185,6 +1177,9 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         head_is_tree,
         policy_approved: opts.policy_approved,
         policy_dir: opts.policy_dir.as_deref(),
+        egress_env_strictly_local: opts
+            .egress_env_override
+            .unwrap_or_else(policy_lock::env_egress_is_strictly_local),
     };
     let mut resolved_locks = match verify_and_resolve_effective_policy_lock(
         &mut batch_reader,
@@ -1278,6 +1273,14 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
     }
 
     // 4. Execute `Tier 1` or `Tier 2` policy evaluation + SARIF `2.1.0` generation.
+    let attr_now_iso = crate::serve::monotonic_iso8601_utc();
+    let diff_attr_ctx = DiffAttributionCtx {
+        effective_base: &effective_base,
+        policy_dir: opts.policy_dir.as_deref(),
+        base_policy_lock: resolved_locks.base_policy_lock.as_ref(),
+        suppress_enrichment: resolved_locks.suppress_adr_enrichment || opts.force_strictly_local,
+        now_iso: &attr_now_iso,
+    };
     if opts.tier == 1 {
         let (mut ast_rules, policy_src) = match load_tier1_ast_policies(
             &mut batch_reader,
@@ -1377,27 +1380,17 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         report.tier1_blocking_violations = blocking;
         report.tier1_advisory_violations = advisory;
 
-        if let Some(ref sarif_path) = opts.sarif_out {
-            let sarif_violations = combine_tier1_sarif_violations(
-                &report.tier1_blocking_violations,
-                &report.tier1_advisory_violations,
-            );
-            let rule_meta = collect_tier1_sarif_rule_metadata(&ast_rules);
-            let sarif_log = build_combined_sarif_log_with_metadata(
-                "cortex-ci-tier1",
-                &sarif_violations,
-                &[],
-                &[],
-                &report.custom_tier2a_audit_paths,
-                &rule_meta,
-            );
-            if let Err((code, msg)) = write_sarif_checked(sarif_path, &opts.workspace, &sarif_log) {
-                let sym = CanonicalExitCode::from_u8(code)
-                    .map(CanonicalExitCode::symbol)
-                    .unwrap_or("CI_ERROR");
-                return report.fail_with(code, sym, msg);
-            }
-            report.sarif_out_path = Some(sarif_path.display().to_string());
+        if let Err((code, msg)) = populate_tier1_attribution_and_sarif(
+            &mut batch_reader,
+            opts,
+            &ast_rules,
+            Some(&diff_attr_ctx),
+            &mut report,
+        ) {
+            let sym = CanonicalExitCode::from_u8(code)
+                .map(CanonicalExitCode::symbol)
+                .unwrap_or("CI_ERROR");
+            return report.fail_with(code, sym, msg);
         }
 
         if !report.tier1_blocking_violations.is_empty() {
@@ -1543,23 +1536,17 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         };
         report.tier2_blocking_violations = blocking_scip;
 
-        if let Some(ref sarif_path) = opts.sarif_out {
-            let rule_meta = collect_tier2_sarif_rule_metadata(&scip_rules);
-            let sarif_log = build_combined_sarif_log_with_metadata(
-                "cortex-ci-tier2",
-                &[],
-                &[],
-                &report.tier2_blocking_violations,
-                &report.custom_tier2a_audit_paths,
-                &rule_meta,
-            );
-            if let Err((code, msg)) = write_sarif_checked(sarif_path, &opts.workspace, &sarif_log) {
-                let sym = CanonicalExitCode::from_u8(code)
-                    .map(CanonicalExitCode::symbol)
-                    .unwrap_or("CI_ERROR");
-                return report.fail_with(code, sym, msg);
-            }
-            report.sarif_out_path = Some(sarif_path.display().to_string());
+        if let Err((code, msg)) = populate_tier2_attribution_and_sarif(
+            &mut batch_reader,
+            opts,
+            &scip_rules,
+            Some(&diff_attr_ctx),
+            &mut report,
+        ) {
+            let sym = CanonicalExitCode::from_u8(code)
+                .map(CanonicalExitCode::symbol)
+                .unwrap_or("CI_ERROR");
+            return report.fail_with(code, sym, msg);
         }
 
         if !report.tier2_blocking_violations.is_empty() {

@@ -1606,3 +1606,253 @@ fn ephemeral_ci_scratch_dir_baseline_allows_untouched_and_blocks_subagent_writes
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn orchestrate_worktree_strictly_local_parity_for_barrier_and_from_sarif_adr_attribution() {
+    use super::barrier::LoopAttemptCtx;
+    use super::repair_loop::build_initial_sarif_feedback;
+    use super::secret_proxy::SecretEnvSanitizer;
+    use super::session_prepare::PreparedSandboxSession;
+    use super::{OrchestrateOptions, format_ci_feedback};
+    use cortex_core::policy_ratchet::{
+        PolicyControls, compute_policy_lock, write_policy_lock_nofollow,
+    };
+    use cortex_core::{adr_frontmatter_signing_digest, parse_markdown_adr};
+
+    let tmp = non_tmp_scratch_dir("orch-adr-attr-sl");
+    let repo = tmp.join("repo");
+    let cortex_home = tmp.join("cortex-home");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("docs/adr")).unwrap();
+    fs::create_dir_all(repo.join(".cortex/rules")).unwrap();
+    fs::create_dir_all(&cortex_home).unwrap();
+
+    let body = "## Decision\nBan forbidden_orch calls.";
+    let stamp = blake3::hash(body.as_bytes()).to_hex().to_string();
+    let fm = format!(
+        "---\nuid: ADR-ORCH-1\ntitle: \"Orchestrate Verified ADR Title\"\nsensitivity: public\nreversibility: one_way_door\nvalid_from: 2026-01-01\nepistemic_status: HUMAN_VERIFIED\nstamped_blake3: {stamp}\n"
+    );
+    let parsed = parse_markdown_adr(&format!("{fm}---\n\n{body}\n")).unwrap();
+    let bound = adr_frontmatter_signing_digest(&parsed.frontmatter, &stamp);
+    fs::write(
+        repo.join("docs/adr/ADR-ORCH-1.md"),
+        format!("{fm}cortex_bound_blake3: {bound}\n---\n\n{body}\n"),
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".cortex/rules/orch.yml"),
+        "id: R-ORCH\nlanguage: Rust\nseverity: error\nenforces: [ADR-ORCH-1]\nmessage: ban orch\nrule:\n  pattern: forbidden_orch()\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@cortex.local"][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "commit.gpgsign", "false"][..],
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let base_oid = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let sarif_path = tmp.join("input.sarif");
+    let sarif_doc = serde_json::json!({
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "test",
+                    "rules": [{
+                        "id": "R-ORCH",
+                        "properties": {
+                            "enforcedAdrs": [{
+                                "uid": "ADR-ORCH-1",
+                                "title": "External SARIF ADR Title",
+                                "path": "docs/adr/ADR-ORCH-1.md"
+                            }]
+                        }
+                    }]
+                }
+            },
+            "results": [{
+                "ruleId": "R-ORCH",
+                "ruleIndex": 0,
+                "level": "error",
+                "message": { "text": "fix violation" },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": "src/lib.rs" },
+                        "region": { "startLine": 1 }
+                    }
+                }]
+            }]
+        }]
+    });
+    fs::write(&sarif_path, serde_json::to_string_pretty(&sarif_doc).unwrap()).unwrap();
+    let secret_sanitizer = SecretEnvSanitizer::from_process_env(&[]);
+
+    let make_opts = |trace: &str| OrchestrateOptions {
+        workspace: repo.clone(),
+        cortex_home: cortex_home.clone(),
+        runner: "direct-test".to_string(),
+        agent: None,
+        cmd: "true".to_string(),
+        base: Some(base_oid.clone()),
+        worktree: true,
+        from_sarif: Some(sarif_path.clone()),
+        resume_trace_id: None,
+        redact_secrets: true,
+        allow_secret_env: Vec::new(),
+        base_scip: None,
+        head_scip: None,
+        max_retries: 0,
+        test_cmd: None,
+        srt_bin: None,
+        container_use_bin: None,
+        srt_settings_override: None,
+        origin_trace_id: Some(trace.to_string()),
+        db_path: None,
+        candidate_utterances: Vec::new(),
+        candidate_lang: None,
+        json: false,
+    };
+
+    // 1. Non-strictly_local worktree session: BOTH barrier feedback (sarif_out: None) AND --from-sarif enrich titles/paths.
+    let opts_cloud = make_opts("orch-adr-cloud-1");
+    let session_cloud = PreparedSandboxSession::prepare_with_human_guard(&opts_cloud, |_| Ok(()))
+        .expect("prepare cloud worktree session");
+    assert!(!session_cloud.strictly_local);
+    let sarif_fb_cloud =
+        super::repair_loop::build_initial_sarif_feedback_with_env(
+            &opts_cloud,
+            &session_cloud,
+            &secret_sanitizer,
+            false,
+        )
+        .expect("cloud sarif feedback");
+    assert!(
+        sarif_fb_cloud
+            .contains("ADR-ORCH-1 (\"External SARIF ADR Title\", docs/adr/ADR-ORCH-1.md)")
+    );
+    // `CORTEX_EGRESS_MODE=strictly_local` env parity suppresses `--from-sarif` even without a lockfile.
+    let sarif_fb_env_sl = super::repair_loop::build_initial_sarif_feedback_with_env(
+        &opts_cloud,
+        &session_cloud,
+        &secret_sanitizer,
+        true,
+    )
+    .expect("env strictly_local sarif feedback");
+    assert!(sarif_fb_env_sl.contains("[enforces: ADR-ORCH-1]"));
+    assert!(!sarif_fb_env_sl.contains("External SARIF ADR Title"));
+    assert!(!sarif_fb_env_sl.contains("docs/adr/ADR-ORCH-1.md"));
+    fs::write(
+        session_cloud.canon_workspace.join("src/lib.rs"),
+        "pub fn bad() { forbidden_orch(); }\n",
+    )
+    .unwrap();
+    let ctx_cloud = LoopAttemptCtx {
+        opts: &opts_cloud,
+        canon_workspace: &session_cloud.canon_workspace,
+        runner_kind: session_cloud.runner_kind,
+        trace_id: &session_cloud.trace_id,
+        task_base_oid: &session_cloud.task_base_oid,
+        ci_tier: session_cloud.ci_tier,
+        max_attempts: session_cloud.max_attempts,
+        staged_srt: &session_cloud.staged_srt,
+        staged_test_srt: session_cloud.staged_test_srt.as_ref(),
+        staged_cu_env: session_cloud.staged_cu_env.as_ref(),
+        initial_orch_policy: &session_cloud.initial_orch_policy,
+        ignored_baseline: &session_cloud.ignored_baseline,
+        secret_sanitizer: &secret_sanitizer,
+        strictly_local: session_cloud.strictly_local,
+    };
+    let mut last_oid = None;
+    let mut hist = Vec::new();
+    let (_oid, ci_cloud) = ctx_cloud
+        .verify_post_step_barrier_and_ci(1, 0, None, false, &mut last_oid, &mut hist)
+        .expect("cloud post-step barrier");
+    assert_eq!(ci_cloud.exit_code, crate::exit_codes::EXIT_CI_VIOLATION);
+    let barrier_fb_cloud = format_ci_feedback(&ci_cloud, session_cloud.strictly_local);
+    assert!(
+        barrier_fb_cloud
+            .contains("ADR-ORCH-1 (\"Orchestrate Verified ADR Title\", docs/adr/ADR-ORCH-1.md)"),
+        "non-strictly_local barrier feedback should enrich ADR, got: {barrier_fb_cloud}"
+    );
+    drop(session_cloud);
+
+    // 2. Uncommitted caller-workspace `strictly_local` lockfile before `--worktree` checkout
+    //    MUST suppress BOTH barrier `execute_ci_check` / `format_ci_feedback` AND `--from-sarif` to UID-only!
+    let mut controls_sl = PolicyControls::minimal_solo_baseline(false, Default::default(), 1);
+    controls_sl.egress_mode = "strictly_local".to_string();
+    let lock_sl = compute_policy_lock(&repo, &controls_sl, &[]).unwrap();
+    write_policy_lock_nofollow(&repo, &lock_sl).unwrap();
+
+    let opts_sl = make_opts("orch-adr-sl-1");
+    let session_sl = PreparedSandboxSession::prepare_with_human_guard(&opts_sl, |_| Ok(()))
+        .expect("prepare strictly_local worktree session");
+    assert!(session_sl.strictly_local);
+    let sarif_fb_sl = build_initial_sarif_feedback(&opts_sl, &session_sl, &secret_sanitizer)
+        .expect("strictly_local sarif feedback");
+    assert!(sarif_fb_sl.contains("[enforces: ADR-ORCH-1]"));
+    assert!(!sarif_fb_sl.contains("External SARIF ADR Title"));
+    assert!(!sarif_fb_sl.contains("docs/adr/ADR-ORCH-1.md"));
+
+    fs::write(
+        session_sl.canon_workspace.join("src/lib.rs"),
+        "pub fn bad() { forbidden_orch(); }\n",
+    )
+    .unwrap();
+    let ctx_sl = LoopAttemptCtx {
+        opts: &opts_sl,
+        canon_workspace: &session_sl.canon_workspace,
+        runner_kind: session_sl.runner_kind,
+        trace_id: &session_sl.trace_id,
+        task_base_oid: &session_sl.task_base_oid,
+        ci_tier: session_sl.ci_tier,
+        max_attempts: session_sl.max_attempts,
+        staged_srt: &session_sl.staged_srt,
+        staged_test_srt: session_sl.staged_test_srt.as_ref(),
+        staged_cu_env: session_sl.staged_cu_env.as_ref(),
+        initial_orch_policy: &session_sl.initial_orch_policy,
+        ignored_baseline: &session_sl.ignored_baseline,
+        secret_sanitizer: &secret_sanitizer,
+        strictly_local: session_sl.strictly_local,
+    };
+    let mut last_oid_sl = None;
+    let mut hist_sl = Vec::new();
+    let (_oid_sl, ci_sl) = ctx_sl
+        .verify_post_step_barrier_and_ci(1, 0, None, false, &mut last_oid_sl, &mut hist_sl)
+        .expect("strictly_local post-step barrier");
+    assert_eq!(ci_sl.exit_code, crate::exit_codes::EXIT_CI_VIOLATION);
+    // Defense-in-depth: `barrier.rs` propagated `force_strictly_local`, so `CiCheckReport` itself is UID-only!
+    assert_eq!(ci_sl.rule_adr_attributions["R-ORCH"][0].title, None);
+    assert_eq!(ci_sl.rule_adr_attributions["R-ORCH"][0].path, None);
+    let barrier_fb_sl = format_ci_feedback(&ci_sl, session_sl.strictly_local);
+    assert!(barrier_fb_sl.contains("[enforces: ADR-ORCH-1]"));
+    assert!(!barrier_fb_sl.contains("Orchestrate Verified ADR Title"));
+    assert!(!barrier_fb_sl.contains("docs/adr/ADR-ORCH-1.md"));
+    drop(session_sl);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

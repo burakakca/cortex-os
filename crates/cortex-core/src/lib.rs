@@ -440,20 +440,7 @@ pub use rule_packs::{
 };
 #[cfg(test)]
 pub use rule_packs::sign_rule_pack_test_ring;
-pub use sarif::{
-    CORTEX_INFORMATION_URI, CORTEX_SARIF_FINGERPRINT_KEY, CUSTOM_TIER2A_AUDIT_SARIF_RULE_ID,
-    MAX_SARIF_SHORT_DESCRIPTION_CHARS, MOVED_SYMBOL_SARIF_RULE_ID, SARIF_SCHEMA_URI,
-    SARIF_VERSION, SarifArtifactLocation, SarifCodeFlow, SarifDriver, SarifLocation, SarifLog,
-    SarifMessage, SarifMultiformatMessage, SarifPhysicalLocation, SarifRegion,
-    SarifReportingConfiguration, SarifReportingDescriptor, SarifResult, SarifRuleMetadata,
-    SarifRun, SarifThreadFlow, SarifThreadFlowLocation, SarifTool, build_combined_sarif_log,
-    build_combined_sarif_log_with_audit, build_combined_sarif_log_with_metadata,
-    build_tier1_sarif_log, build_tier1_sarif_log_with_audit, build_tier2_sarif_log,
-    collect_tier1_sarif_rule_metadata, collect_tier2_sarif_rule_metadata,
-    decode_sarif_artifact_uri_to_rel_path, is_non_violation_sarif_rule_id,
-    normalize_sarif_artifact_uri, normalize_sarif_level, render_sarif_json_pretty,
-    write_sarif_file_nofollow,
-};
+pub use sarif::*;
 pub use schema::{
     CORTEX_CODE_SQLITE_DDL, CORTEX_SCHEMA_USER_VERSION, CORTEX_SCHEMA_VERSION, CORTEX_SQLITE_DDL,
     CONNECTION_INIT_PRAGMAS, CortexMeta, EdgeRecord, EdgeRelation, EpistemicStatus, HitlAction,

@@ -2,6 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+use super::adr_help::{
+    SarifAdrAttribution, append_enforced_adrs_to_help, build_descriptor_properties,
+    merge_enforced_uids, normalize_enforced_adrs,
+};
 use crate::ast_synthesis::CompiledAstPolicyRule;
 use crate::sarif::{
     CORTEX_INFORMATION_URI, CUSTOM_TIER2A_AUDIT_SARIF_RULE_ID, MAX_SARIF_SHORT_DESCRIPTION_CHARS,
@@ -11,7 +15,8 @@ use crate::scip_assertion::{ScipAssertionViolationKind, ScipPathAssertionRule};
 use std::collections::BTreeMap;
 
 /// Optional rule-level metadata supplied by policy loaders so SARIF `tool.driver.rules[]`
-/// descriptors carry complete descriptions, remediation notes, and documentation links.
+/// descriptors carry complete descriptions, remediation notes, documentation links, and
+/// governing-ADR attributions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SarifRuleMetadata {
     pub name: Option<String>,
@@ -22,6 +27,24 @@ pub struct SarifRuleMetadata {
     pub must_reach_any_globs: Vec<String>,
     pub must_not_reach_globs: Vec<String>,
     pub max_hops: Option<usize>,
+    pub enforced_adrs: Vec<SarifAdrAttribution>,
+}
+
+/// Overlay verified governing-ADR attributions onto collected SARIF rule metadata entries.
+pub fn apply_rule_adr_attributions_to_metadata(
+    rule_metadata: &mut BTreeMap<String, SarifRuleMetadata>,
+    attributions: &BTreeMap<String, Vec<SarifAdrAttribution>>,
+) {
+    for (rule_id, items) in attributions {
+        let normalized = normalize_enforced_adrs(items);
+        if normalized.is_empty() {
+            continue;
+        }
+        rule_metadata
+            .entry(rule_id.clone())
+            .or_default()
+            .enforced_adrs = normalized;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,7 +236,7 @@ pub(super) fn rule_id_to_pascal_name(rule_id: &str) -> Option<String> {
     }
 }
 
-fn md_inline_code(raw: &str) -> String {
+pub(super) fn md_inline_code(raw: &str) -> String {
     let max_run = raw
         .split(|c| c != '`')
         .map(str::len)
@@ -257,7 +280,7 @@ pub fn collect_tier1_sarif_rule_metadata(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        out.entry(rule.id.clone()).or_insert_with(|| SarifRuleMetadata {
+        let entry = out.entry(rule.id.clone()).or_insert_with(|| SarifRuleMetadata {
             name: rule_id_to_pascal_name(&rule.id),
             short_description: (!msg.is_empty()).then(|| msg.to_string()),
             full_description: (!msg.is_empty()).then(|| msg.to_string()),
@@ -266,7 +289,9 @@ pub fn collect_tier1_sarif_rule_metadata(
             must_reach_any_globs: Vec::new(),
             must_not_reach_globs: Vec::new(),
             max_hops: None,
+            enforced_adrs: Vec::new(),
         });
+        merge_enforced_uids(&mut entry.enforced_adrs, &rule.enforces);
     }
     out
 }
@@ -284,7 +309,7 @@ pub fn collect_tier2_sarif_rule_metadata(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        out.entry(rule.id.clone()).or_insert_with(|| SarifRuleMetadata {
+        let entry = out.entry(rule.id.clone()).or_insert_with(|| SarifRuleMetadata {
             name: rule_id_to_pascal_name(&rule.id),
             short_description: msg.clone(),
             full_description: msg,
@@ -301,7 +326,9 @@ pub fn collect_tier2_sarif_rule_metadata(
                 .map(|s| s.symbol_glob.clone())
                 .collect(),
             max_hops: Some(rule.max_hops),
+            enforced_adrs: Vec::new(),
         });
+        merge_enforced_uids(&mut entry.enforced_adrs, &rule.enforces);
     }
     out
 }
@@ -332,6 +359,7 @@ fn make_builtin_descriptor(
         default_configuration: Some(SarifReportingConfiguration {
             level: level.to_string(),
         }),
+        properties: None,
     }
 }
 
@@ -421,6 +449,9 @@ pub(super) fn build_tier1_rule_descriptor(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let enforced_adrs = meta
+        .map(|m| normalize_enforced_adrs(&m.enforced_adrs))
+        .unwrap_or_default();
     let mut help_text = format!("Rule {rule_id}: {full_text}");
     let mut help_md = format!("## Rule {}\n\n{full_text}", md_inline_code(rule_id));
     if let Some(extra) = note {
@@ -429,6 +460,7 @@ pub(super) fn build_tier1_rule_descriptor(
         help_md.push_str("\n\n### Policy Notes\n\n");
         help_md.push_str(extra);
     }
+    append_enforced_adrs_to_help(&mut help_text, &mut help_md, &enforced_adrs);
     help_text.push_str(
         "\n\nRemediation: Refactor the matched AST construct to satisfy the policy rule in `.cortex/rules/` and re-run `cortex ci-check --tier 1`. Do not add inline suppression comments.",
     );
@@ -451,6 +483,7 @@ pub(super) fn build_tier1_rule_descriptor(
         default_configuration: Some(SarifReportingConfiguration {
             level: level.to_string(),
         }),
+        properties: build_descriptor_properties(&enforced_adrs),
     }
 }
 
@@ -540,12 +573,16 @@ pub(super) fn build_tier2_rule_descriptor(
             md_clauses.push(format!("- {extra}"));
         }
     }
+    let enforced_adrs = meta
+        .map(|m| normalize_enforced_adrs(&m.enforced_adrs))
+        .unwrap_or_default();
     if !text_clauses.is_empty() {
         help_text.push_str("\n\n");
         help_text.push_str(&text_clauses.join("\n"));
         help_md.push_str("\n\n### Contract Constraints\n\n");
         help_md.push_str(&md_clauses.join("\n"));
     }
+    append_enforced_adrs_to_help(&mut help_text, &mut help_md, &enforced_adrs);
     help_text.push_str("\n\nRemediation: ");
     help_text.push_str(default_remediation_text);
     help_md.push_str("\n\n## Remediation\n\n");
@@ -566,5 +603,6 @@ pub(super) fn build_tier2_rule_descriptor(
         default_configuration: Some(SarifReportingConfiguration {
             level: level.to_string(),
         }),
+        properties: build_descriptor_properties(&enforced_adrs),
     }
 }

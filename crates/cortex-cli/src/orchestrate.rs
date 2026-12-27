@@ -59,12 +59,13 @@ pub use sandbox_srt::{
 };
 pub use sarif_repair::{
     MAX_SARIF_REPAIR_BYTES, SarifRepairFinding, format_sarif_repair_feedback,
-    parse_sarif_findings_for_repair,
+    format_sarif_repair_feedback_scoped, parse_sarif_findings_for_repair,
 };
 pub use secret_proxy::{REDACTED_SECRET_PLACEHOLDER, SecretEnvSanitizer};
 pub use worktree::IsolatedWorktreeGuard;
 
 use crate::ci_check::CiCheckReport;
+use crate::ci_check::adr_attribution::format_rule_adr_attribution_suffix;
 use crate::exit_codes::{
     CORTEX_ERR_SANDBOX_UNAVAILABLE, CORTEX_ERR_SHALLOW_REPO, CanonicalExitCode,
 };
@@ -192,21 +193,31 @@ impl OrchestrateReport {
     }
 }
 
-pub(crate) fn format_ci_feedback(ci_report: &CiCheckReport) -> String {
+pub(crate) fn format_ci_feedback(ci_report: &CiCheckReport, strictly_local: bool) -> String {
     let mut lines = Vec::new();
     if let Some(ref msg) = ci_report.error_message {
         lines.push(msg.clone());
     }
     for v in &ci_report.tier1_blocking_violations {
+        let adr_suffix = format_rule_adr_attribution_suffix(
+            &ci_report.rule_adr_attributions,
+            &v.rule_id,
+            strictly_local,
+        );
         lines.push(format!(
-            "[{} / {}] {}:{}:{}: {}",
-            v.rule_id, v.severity, v.file_path, v.start_line, v.start_col, v.message
+            "[{} / {}] {}:{}:{}: {}{}",
+            v.rule_id, v.severity, v.file_path, v.start_line, v.start_col, v.message, adr_suffix
         ));
     }
     for sv in &ci_report.tier2_blocking_violations {
+        let adr_suffix = format_rule_adr_attribution_suffix(
+            &ci_report.rule_adr_attributions,
+            &sv.rule_id,
+            strictly_local,
+        );
         lines.push(format!(
-            "[{} / {}] {}:{}: {}",
-            sv.rule_id, sv.severity, sv.entrypoint_file, sv.entrypoint_line, sv.message
+            "[{} / {}] {}:{}: {}{}",
+            sv.rule_id, sv.severity, sv.entrypoint_file, sv.entrypoint_line, sv.message, adr_suffix
         ));
     }
     if lines.is_empty() {

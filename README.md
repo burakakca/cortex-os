@@ -74,7 +74,7 @@ Hooks and stateless offline recall work immediately without a background daemon.
 | :--- | :--- | :--- |
 | **Live Harness Hooks** | Blocks `.env*` / secret reads, protected governance tampering, and agent bypass commands across `PreToolUse` and `Stop`. | `< 15 ms`, zero DB opens, zero ML weights |
 | **Verified Memory & MCP Exocortex** | Injects relevant `HUMAN_VERIFIED` decisions and revoked warnings; quarantines agent-proposed rules (`cortex_teach_rule`) until human `/dev/tty` PIN or maintainer SSHSIG approval; challenges `one_way_door` changes (`cortex_steelman_challenge`). | Shared `0600` local UDS daemon (`+0 MB` per agent bridge) with automatic stateless offline fallback |
-| **Stateless PR Gate (`cortex ci-check`)** | Enforces `.cortex/rules/**` AST rules (with legacy rename reconciliation), zero inline suppressions, `policy.lock.json` ratchets, and optional Tier 2 SCIP reachability (`SARIF 2.1.0`). | `< 120 MB` RSS in CI, zero DB / zero model required for Tier 1 |
+| **Stateless PR Gate (`cortex ci-check`)** | Enforces `.cortex/rules/**` AST rules (with legacy rename reconciliation), zero inline suppressions, `policy.lock.json` ratchets, governing-ADR `SARIF 2.1.0` attribution, and optional Tier 2 SCIP reachability. | `< 120 MB` RSS in CI, zero DB / zero model required for Tier 1 |
 | **Optional Local Tools** | Isolated subagent runner (`cortex orchestrate`), SCIP code-graph indexing (`cortex scip`), local audit ledger (`cortex audit`), TUI/Web consoles (`tui`, `ui`), signed rule packs, and self-hosted E2EE `Cortex Relay` (`relay`, `sync`). | All optional; single binary (`Apache-2.0`) |
 
 ---
@@ -90,7 +90,7 @@ Your codebase, SQLite memory, and SCIP symbol graphs stay on your workstation an
 ## Documentation
 
 - **[Product Introduction & Getting Started](docs/product-overview-and-getting-started.md):** Tool comparison matrix, Greenfield/Brownfield onboarding, OSS contributor mode, and FAQ.
-- **[Documentation Index & Sealed ADR Registry](docs/README.md):** Full reading order, single-source-of-truth ownership table, and canonical `ADR-0001..ADR-20261226-029805` index.
+- **[Documentation Index & Sealed ADR Registry](docs/README.md):** Full reading order, single-source-of-truth ownership table, and canonical `ADR-0001..ADR-20261227-23206D` index.
 - **[Features & Full CLI Reference](docs/features-and-cli-guide.md):** Complete CLI subcommand and flag reference (all 46 commands, grouped 5-section `--help`), runtime capability tiers, exit codes, and MCP tools/prompts.
 - **[Integrations, CI Governance & Isolation](docs/integrations-and-isolation.md):** Harness layouts, GitHub Actions CI setup, SCIP sandboxes, `orchestrate`, `cortex service`, `DOC-01..DOC-14`, and troubleshooting.
 - **[Team & Multi-Discipline Governance](docs/team-and-multi-discipline-governance.md):** Enforcement vs. personal cognitive planes, `policy.lock.json`, maintainer RBAC/vetoes, and multi-sig ADRs.
