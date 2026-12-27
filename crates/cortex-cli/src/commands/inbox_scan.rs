@@ -10,7 +10,10 @@ use cortex_core::adr_health::{
 use cortex_core::adr_registry::{
     AdrLockfile, AdrRegistryError, MAX_ADR_FILE_BYTES, read_adr_bytes_nofollow,
 };
-use cortex_core::db::shadow_ops::canonicalize_shadow_utc_iso;
+use cortex_core::db::shadow_ops::{
+    canonicalize_shadow_utc_iso, compute_shadow_corroboration_map,
+    list_unpromoted_shadow_candidates,
+};
 use cortex_core::fs_safe::is_macos_os_root_symlink;
 use cortex_core::is_unverified_shadow_session_id;
 use cortex_core::schema_v5::SHADOW_MAX_ROWS_PER_NAMESPACE;
@@ -729,57 +732,46 @@ fn query_shadow_queue(
         return Ok((Vec::new(), 0));
     }
     let canon_now = canonicalize_shadow_utc_iso(now_iso).map_err(|e| e.to_string())?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT candidate_id, text, hit_count, decision_score, first_session_id, expires_at
-             FROM shadow_rule_candidates
-             WHERE namespace = ?1
-               AND expires_at > ?2
-               AND promoted_mutation_id IS NULL
-             ORDER BY hit_count DESC, decision_score DESC, candidate_id ASC
-             LIMIT ?3",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(
-            params![namespace, canon_now, SHADOW_MAX_ROWS_PER_NAMESPACE as i64],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, f64>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                ))
-            },
-        )
-        .map_err(|e| e.to_string())?;
+    let unpromoted = list_unpromoted_shadow_candidates(
+        conn,
+        namespace,
+        &canon_now,
+        SHADOW_MAX_ROWS_PER_NAMESPACE,
+    )
+    .map_err(|e| e.to_string())?;
+    let corrob_map = compute_shadow_corroboration_map(&unpromoted);
 
     let mut corroborated = Vec::new();
     let mut single_hit_count = 0usize;
-    for row in rows {
-        let (candidate_id, text, hit_count, decision_score, first_session_id, expires_at) =
-            row.map_err(|e| e.to_string())?;
-        if hit_count < 2 {
+    for row in unpromoted {
+        let verified = !is_unverified_shadow_session_id(&row.first_session_id);
+        let effective_hits = corrob_map
+            .get(&row.candidate_id)
+            .map_or(row.hit_count, |s| s.effective_hits);
+        if !verified || effective_hits < 2 {
             single_hit_count += 1;
             continue;
         }
-        let verified = !is_unverified_shadow_session_id(&first_session_id);
-        let excerpt = truncate_utf8_word_boundary(&text, SHADOW_EXCERPT_CHARS);
-        let safe_id = shell_safe_arg(&candidate_id);
+        let excerpt = truncate_utf8_word_boundary(&row.text, SHADOW_EXCERPT_CHARS);
+        let safe_id = shell_safe_arg(&row.candidate_id);
         corroborated.push(InboxShadowItem {
             show_command: format!("cortex consolidate --show-shadow {safe_id}"),
             stage_command: format!("cortex consolidate --stage-shadow {safe_id}"),
             dismiss_command: format!("cortex consolidate --dismiss-shadow {safe_id}"),
-            candidate_id,
-            hit_count,
+            candidate_id: row.candidate_id,
+            hit_count: effective_hits,
             verified,
-            decision_score: (decision_score * 10_000.0).round() / 10_000.0,
-            expires_at,
+            decision_score: (row.decision_score * 10_000.0).round() / 10_000.0,
+            expires_at: row.expires_at,
             excerpt,
         });
     }
+    corroborated.sort_by(|a, b| {
+        b.hit_count
+            .cmp(&a.hit_count)
+            .then_with(|| b.decision_score.total_cmp(&a.decision_score))
+            .then_with(|| a.candidate_id.cmp(&b.candidate_id))
+    });
     Ok((corroborated, single_hit_count))
 }
 

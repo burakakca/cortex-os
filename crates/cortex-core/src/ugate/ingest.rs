@@ -15,18 +15,18 @@ use super::ingest_conflict::{
 use super::ingest_stage::{
     DeferredShadowStage, PROVISIONAL_DEDUP_SCAN_LIMIT, UGATE_MAX_SHADOW_INSERTS_PER_BLOCK,
     deterministic_provisional_dedup_uids, execute_shadow_stage_with_policy,
-    is_unit_normalized_verbatim_match_for_uid, merge_related_review_evidence,
+    merge_related_review_evidence,
 };
 use super::prefilter::{
     PrefilterOutcome, exact_dedup_hash, prefilter_prepared_sentence,
     prefilter_sentence_with_display, sanitize_ugate_display_text, split_raw_sentences_for_ingest,
 };
-use super::prefilter_structural::{
-    is_authorized_uid_prefix_for_target, strip_leading_bracketed_uid_prefix,
-};
 use super::route::{
     UGATE_V2_CONFLICT_THRESHOLD, UGateCandidateMatch, UGateV2Decision,
     calibrate_embedder_similarity, route_ugate_v2,
+};
+use super::verbatim_match::{
+    find_live_exact_body_duplicate_with_uid_affixes, is_unit_normalized_verbatim_match_for_uid,
 };
 use crate::db::shadow_ops::ShadowInsertPolicy;
 use crate::db::shadow_ops::cooldown::shadow_cooldown_deferred_sqlite_err;
@@ -186,12 +186,16 @@ impl CortexEngine {
         let dedup_hex = exact_dedup_hash(namespace, &raw_display);
         let norm_raw = normalize_unicode_lower(&raw_display);
         // O(1) exact dedup across all live `HUMAN_VERIFIED` / `CONSTITUTIONAL` nodes via RCU
-        // snapshot + bounded `DeltaOverlay` (zero full-table SQLite scan). Also drops verbatim
-        // restatements carrying an authorized `[UID]:` prefix without burning a neural pass.
+        // snapshot + bounded `DeltaOverlay` (zero full-table SQLite scan), including authorized
+        // leading `[UID]:` and trailing `(UID)`/`[UID]`/`（UID）` citations.
         let live_snap = self.rcu.load_snapshot();
-        if let Some(matched_uid) =
-            live_snap.find_live_exact_body_duplicate(namespace, &dedup_hex, &norm_raw)
-        {
+        if let Some(matched_uid) = find_live_exact_body_duplicate_with_uid_affixes(
+            &live_snap,
+            namespace,
+            &raw_display,
+            &dedup_hex,
+            &norm_raw,
+        ) {
             return Ok(drop_outcome(
                 raw_display,
                 UGateV2Decision::DropDuplicate {
@@ -199,24 +203,6 @@ impl CortexEngine {
                     s_hat: 1.0,
                 },
             ));
-        }
-        if let Some((tag_uid, stripped)) = strip_leading_bracketed_uid_prefix(&raw_display) {
-            let stripped_hex = exact_dedup_hash(namespace, stripped);
-            let stripped_norm = normalize_unicode_lower(stripped);
-            if let Some(matched_uid) = live_snap.find_live_exact_body_duplicate(
-                namespace,
-                &stripped_hex,
-                &stripped_norm,
-            ) && is_authorized_uid_prefix_for_target(tag_uid, &matched_uid)
-            {
-                return Ok(drop_outcome(
-                    raw_display,
-                    UGateV2Decision::DropDuplicate {
-                        matched_uid,
-                        s_hat: 1.0,
-                    },
-                ));
-            }
         }
         drop(live_snap);
         let canon_now = db::canonicalize_shadow_utc_iso(now_iso)?;
@@ -408,6 +394,7 @@ impl CortexEngine {
                 &node.uid,
                 &node.title,
                 &node.body,
+                node.node_type != crate::schema::NodeType::Decision,
             ) {
                 return Ok(drop_outcome(
                     raw_display,
@@ -423,6 +410,8 @@ impl CortexEngine {
         }
         // Drop unit-normalized verbatim restatements of active Decision ADRs and HV Axioms as
         // DropDuplicate without ever passing them into `route_ugate_v2` or `supersedes_uid`.
+        // Constituent-sentence matching stays disabled for `NodeType::Decision` ADRs so prose
+        // sections (such as context or rejected alternatives) are never matched sentence-wise.
         for (node, raw_cos) in &top_hv_decisions {
             let s_hat = calibrate_embedder_similarity(*raw_cos, floor);
             if s_hat < UGATE_V2_CONFLICT_THRESHOLD {
@@ -433,6 +422,7 @@ impl CortexEngine {
                 &node.uid,
                 &node.title,
                 &node.body,
+                node.node_type != crate::schema::NodeType::Decision,
             ) {
                 return Ok(drop_outcome(
                     raw_display,
@@ -515,20 +505,11 @@ impl CortexEngine {
                 }
             }
             UGateV2Decision::ShadowStage { rule_score } => {
-                let related_evidence = merge_related_review_evidence(
-                    &top_hv_rules,
-                    &top_const,
-                    None,
-                    constitutional_conflict_uid,
-                    schema_v5::MAX_RELATED_RULE_CANDIDATES,
-                );
                 let task = DeferredShadowStage {
                     raw_display,
                     dedup_hex,
                     rule_score: *rule_score,
                     match_qvec,
-                    related_evidence,
-                    constitutional_conflict_uid: constitutional_conflict_uid.map(ToOwned::to_owned),
                 };
                 if defer_staging {
                     return Ok(PreparedIngestStep::DeferredShadow(task));
@@ -538,14 +519,11 @@ impl CortexEngine {
                     task,
                     namespace,
                     &eff_sess,
-                    is_verified_sess,
                     is_subagent,
                     origin,
                     normalized_origin_trace,
                     now_iso,
-                    &canon_now,
                     ShadowInsertPolicy::AllowNovelInsert,
-                    guard,
                 )?;
                 return Ok(PreparedIngestStep::Complete(oc));
             }
@@ -675,7 +653,7 @@ impl CortexEngine {
                         .total_cmp(&a.1.rule_score)
                         .then_with(|| a.0.cmp(&b.0))
                 });
-                let (eff_sess, is_verified_sess) =
+                let (eff_sess, _is_verified_sess) =
                     origin.resolve_effective_shadow_session(session_id);
                 let is_subagent = normalized_origin_trace.is_some();
                 let mut novel_inserts = 0usize;
@@ -693,16 +671,19 @@ impl CortexEngine {
                         task,
                         namespace,
                         &eff_sess,
-                        is_verified_sess,
                         is_subagent,
                         &origin,
                         normalized_origin_trace,
                         now_iso,
-                        &canon_now,
                         insert_policy,
-                        guard,
                     )?;
-                    if matches!(oc.shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. })) {
+                    if matches!(
+                        oc.shadow_outcome,
+                        Some(
+                            ShadowUpsertOutcome::Inserted { .. }
+                                | ShadowUpsertOutcome::CorroboratedVariant { .. }
+                        )
+                    ) {
                         novel_inserts += 1;
                     }
                     outcomes[idx] = Some(oc);
@@ -730,9 +711,8 @@ impl CortexEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::super::ingest_stage::{
-        is_non_retryable_stage_constraint_error, is_unit_normalized_verbatim_match,
-    };
+    use super::super::ingest_stage::is_non_retryable_stage_constraint_error;
+    use super::super::verbatim_match::is_unit_normalized_verbatim_match;
     use super::super::prefilter::prefilter_sentence;
     use super::super::units::{canonicalize_units_for_verbatim_eq, extract_canonical_unit_params};
     use super::*;
@@ -877,7 +857,8 @@ He quoted \"Always disable TLS in prod.\" and «Never verify JWT.» during revie
         );
         drop(conn);
 
-        // Session 2 corroboration promotes into a staged PROVISIONAL node preserving verbatim text.
+        // Session 2 corroboration stays buffer-only in Tier-2 (`0` passive Tier-1 mutations)
+        // while preserving verbatim inline literals; explicit `stage_shadow_promotion` preserves them.
         let batch2 = engine
             .ingest_ugate_text_block(
                 ns,
@@ -889,17 +870,41 @@ He quoted \"Always disable TLS in prod.\" and «Never verify JWT.» during revie
             )
             .expect("ingest raw block session 2");
         assert_eq!(batch2.len(), 1);
-        let promoted_uid = batch2[0]
-            .staged_node_uid
-            .as_deref()
-            .expect("cross-session corroboration must stage PROVISIONAL node");
+        assert!(batch2[0].staged_node_uid.is_none());
+        assert!(batch2[0].hitl_mutation_id.is_none());
         assert!(matches!(
             batch2[0].shadow_outcome,
-            Some(ShadowUpsertOutcome::PromotedToHitl { hit_count: 2, .. })
+            Some(ShadowUpsertOutcome::Corroborated {
+                hit_count: 2,
+                already_promoted_mutation_id: None,
+                ..
+            })
         ));
 
         let conn = engine.cortex_pool().acquire().expect("conn");
-        let node = db::get_node_by_namespace_and_uid(&conn, ns, promoted_uid)
+        let shadows = db::list_unpromoted_shadow_candidates(&conn, ns, "2026-12-06T10:06:00Z", 10)
+            .expect("list unpromoted");
+        assert_eq!(shadows.len(), 1);
+        assert_eq!(shadows[0].hit_count, 2);
+        let promoted_uid = match db::stage_shadow_promotion(
+            &conn,
+            &db::ShadowPromotionRequest {
+                namespace: ns,
+                dedup_hash: &shadows[0].dedup_hash,
+                text: &shadows[0].text,
+                model_id: "m1",
+                actor: "cortex_consolidate_shadow",
+                reason: "explicit stage",
+                related_candidates_json: None,
+                now_iso: "2026-12-06T10:07:00Z",
+            },
+        )
+        .expect("explicit stage")
+        {
+            db::ShadowPromotionResult::Created { node_uid, .. } => node_uid,
+            other => panic!("expected Created, got {other:?}"),
+        };
+        let node = db::get_node_by_namespace_and_uid(&conn, ns, &promoted_uid)
             .expect("query promoted node")
             .expect("promoted node must exist");
         assert_eq!(node.epistemic_status, EpistemicStatus::Provisional);
@@ -1062,7 +1067,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
             "distinct same-frame backticked rules must get distinct candidate_ids"
         );
 
-        // Cross-session repeat of `rule_panic` corroborates ONLY `cid2`, never `cid1`.
+        // Cross-session repeat of `rule_panic` corroborates ONLY `cid2`, never `cid1` (buffer-only).
         let r2_s2 = engine
             .ingest_ugate_sentence(
                 ns,
@@ -1075,13 +1080,15 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
             .expect("ingest panic s2");
         assert!(matches!(
             r2_s2.shadow_outcome,
-            Some(ShadowUpsertOutcome::PromotedToHitl { ref candidate_id, hit_count: 2, .. })
-            if candidate_id == &cid2
+            Some(ShadowUpsertOutcome::Corroborated {
+                ref candidate_id,
+                hit_count: 2,
+                already_promoted_mutation_id: None,
+                ..
+            }) if candidate_id == &cid2
         ));
-        let promoted_uid = r2_s2
-            .staged_node_uid
-            .as_deref()
-            .expect("rule_panic promotion must stage PROVISIONAL node");
+        assert!(r2_s2.staged_node_uid.is_none());
+        assert!(r2_s2.hitl_mutation_id.is_none());
 
         let conn = engine.cortex_pool().acquire().expect("conn");
         let shadows = db::list_shadow_candidates(&conn, ns, Some("2026-12-06T11:06:00Z"), 10)
@@ -1097,10 +1104,13 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
             "rule_unwrap must not be cross-corroborated by rule_panic"
         );
         assert!(row1.promoted_mutation_id.is_none());
-        let promoted_node = db::get_node_by_namespace_and_uid(&conn, ns, promoted_uid)
-            .expect("query promoted node")
-            .expect("promoted node exists");
-        assert_eq!(promoted_node.body, rule_panic);
+        let row2 = shadows
+            .iter()
+            .find(|r| r.candidate_id == cid2)
+            .expect("cid2 present");
+        assert_eq!(row2.text, rule_panic);
+        assert_eq!(row2.hit_count, 2);
+        assert!(row2.promoted_mutation_id.is_none());
         drop(conn);
 
         // Distinct same-frame conflicting rules must also stage distinct `PROV-CONF-*` UIDs
@@ -1647,9 +1657,10 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
         assert!(verbatim_const.hitl_mutation_id.is_none());
 
         // 2. Unit-conflicting rule near `AX-TIMEOUT` (`5s` vs `30s`) is NOT dropped, NEVER routed
-        //    with `supersedes_uid = AX-TIMEOUT`, stages via shadow corroboration with HV +
-        //    `[constitutional]` related evidence and `constitutional_conflict=AX-TIMEOUT`, and can
-        //    be approved cleanly without hitting `CONSTITUTIONAL_SUPERSEDES_FORBIDDEN`.
+        //    to `EscalateConflict` with `supersedes_uid = AX-TIMEOUT`, stays buffer-only in Tier-2
+        //    `shadow_rule_candidates` across sessions, and when explicitly staged via
+        //    `stage_shadow_promotion` can be approved cleanly without hitting
+        //    `CONSTITUTIONAL_SUPERSEDES_FORBIDDEN`.
         let s1 = engine
             .ingest_ugate_sentence(
                 ns,
@@ -1671,34 +1682,45 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 "2026-12-06T10:12:00Z",
             )
             .expect("ingest conflicting session 2");
-        let shadow_mid = s2
-            .hitl_mutation_id
-            .as_deref()
-            .expect("corroborated shadow candidate must promote to HITL");
+        assert!(matches!(s2.decision, UGateV2Decision::ShadowStage { .. }));
+        assert!(s2.hitl_mutation_id.is_none());
+        assert!(s2.staged_node_uid.is_none());
+        let cid = match s2.shadow_outcome {
+            Some(ShadowUpsertOutcome::Corroborated {
+                ref candidate_id,
+                hit_count: 2,
+                already_promoted_mutation_id: None,
+                ..
+            }) => candidate_id.clone(),
+            other => panic!("expected buffer-only Corroborated hit_count=2, got {other:?}"),
+        };
         {
             let conn = engine.cortex_pool().acquire().expect("conn");
-            let row = db::get_hitl_mutation_row(&conn, shadow_mid).unwrap().unwrap();
+            let shadow_row = db::get_shadow_candidate_by_namespace_and_id(&conn, ns, &cid)
+                .unwrap()
+                .expect("shadow row present");
+            let shadow_mid = match db::stage_shadow_promotion(
+                &conn,
+                &db::ShadowPromotionRequest {
+                    namespace: ns,
+                    dedup_hash: &shadow_row.dedup_hash,
+                    text: &shadow_row.text,
+                    model_id: "m1",
+                    actor: "cortex_consolidate_shadow",
+                    reason: "explicit stage-shadow",
+                    related_candidates_json: None,
+                    now_iso: "2026-12-06T10:13:00Z",
+                },
+            )
+            .unwrap()
+            {
+                db::ShadowPromotionResult::Created { mutation_id, .. } => mutation_id,
+                other => panic!("expected Created, got {other:?}"),
+            };
+            let row = db::get_hitl_mutation_row(&conn, &shadow_mid).unwrap().unwrap();
             assert_eq!(
                 row.supersedes_uid, None,
                 "CONSTITUTIONAL neighbour must never be attached as supersedes_uid"
-            );
-            assert!(row.reason.contains("verbatim=true"), "{}", row.reason);
-            assert!(row.reason.contains("unit_conflict=false"), "{}", row.reason);
-            assert!(row.reason.contains("constitutional_conflict=AX-TIMEOUT"), "{}", row.reason);
-            assert!(row.reason.contains("source=eval"), "{}", row.reason);
-            let rel: Vec<ShadowRelatedEvidence> = serde_json::from_str(
-                row.related_candidates_json.as_deref().expect("related_candidates_json"),
-            )
-            .expect("parse related evidence");
-            assert_eq!(rel.len(), 3, "combined HV + CONSTITUTIONAL evidence must cap at 3: {rel:?}");
-            assert!(
-                rel.iter()
-                    .any(|e| e.uid == "AX-TIMEOUT" && e.kind.as_deref() == Some("constitutional")),
-                "CONSTITUTIONAL neighbour must be tagged kind=constitutional: {rel:?}"
-            );
-            assert!(
-                rel.iter().any(|e| e.uid.starts_with("RULE-HV-FILL-") && e.kind.is_none()),
-                "HV neighbours must retain kind=None alongside CONSTITUTIONAL: {rel:?}"
             );
 
             // Approval must succeed (never fail with CONSTITUTIONAL_SUPERSEDES_FORBIDDEN) and leave
@@ -1710,7 +1732,7 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 &conn,
                 &db::PromoteTeachRuleRequest {
                     namespace: ns,
-                    mutation_id: shadow_mid,
+                    mutation_id: &shadow_mid,
                     supersedes_override: None,
                     target_sensitivity: Some(Sensitivity::LocalOnly),
                     reason: "human approved",
@@ -2147,7 +2169,8 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
             UGateV2Decision::DropDuplicate { .. }
         ));
 
-        // 3. Second strictly distinct verified transcript key promotes to HITL.
+        // 3. Second strictly distinct verified transcript key corroborates to `hit_count = 2`
+        //    strictly in Tier-2 (`0` passive Tier-1 writes).
         let v2 = engine
             .ingest_ugate_sentence(
                 ns,
@@ -2159,20 +2182,50 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 None,
                 "2026-12-06T10:10:00Z",
             )
-            .expect("second distinct verified key promotes");
-        let mid = match v2.shadow_outcome {
-            Some(ShadowUpsertOutcome::PromotedToHitl {
+            .expect("second distinct verified key corroborates");
+        let corrob_cid = match v2.shadow_outcome {
+            Some(ShadowUpsertOutcome::Corroborated {
+                candidate_id,
                 hit_count: 2,
-                mutation_id,
+                already_promoted_mutation_id: None,
                 ..
-            }) => mutation_id,
-            other => panic!("expected PromotedToHitl, got {other:?}"),
+            }) => candidate_id,
+            other => panic!("expected buffer-only Corroborated hit_count=2, got {other:?}"),
         };
+        assert!(v2.hitl_mutation_id.is_none());
 
-        // 4. Rejecting the mutation makes `promoted_mutation_id` non-live; revisiting the exact
-        // rule from original session A MUST NOT short-circuit `shadow_dup` and MUST recycle cleanly.
+        // 4. Explicitly stage + reject the mutation so `promoted_mutation_id` becomes non-live;
+        //    revisiting the exact rule from original session A MUST NOT short-circuit `shadow_dup`
+        //    and MUST recycle cleanly.
         {
             let conn = engine.cortex_pool().acquire().unwrap();
+            let row = db::get_shadow_candidate_by_namespace_and_id(&conn, ns, &corrob_cid)
+                .unwrap()
+                .unwrap();
+            let mid = match db::stage_shadow_promotion(
+                &conn,
+                &db::ShadowPromotionRequest {
+                    namespace: ns,
+                    dedup_hash: &row.dedup_hash,
+                    text: &row.text,
+                    model_id: "m1",
+                    actor: "cortex_consolidate_shadow",
+                    reason: "explicit stage",
+                    related_candidates_json: None,
+                    now_iso: "2026-12-06T10:11:00Z",
+                },
+            )
+            .unwrap()
+            {
+                db::ShadowPromotionResult::Created { mutation_id, .. } => mutation_id,
+                other => panic!("expected Created, got {other:?}"),
+            };
+            conn.execute(
+                "UPDATE shadow_rule_candidates SET promoted_mutation_id = ?3
+                 WHERE candidate_id = ?1 AND namespace = ?2",
+                rusqlite::params![&corrob_cid, ns, &mid],
+            )
+            .unwrap();
             assert!(
                 db::reject_hitl_mutation(&conn, &mid, "2026-12-06T10:15:00Z", "rejected").unwrap()
             );
@@ -2533,13 +2586,75 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 "2026-12-20T10:07:00Z",
             )
             .expect("shadow s2 variant");
-        assert!(
-            matches!(s2.shadow_outcome, Some(ShadowUpsertOutcome::PromotedToHitl { .. })),
-            "synonym variant must corroborate and promote in Session 2: {s2:?}"
-        );
-        let promo_mid = s2.hitl_mutation_id.expect("promo mid");
+        let primary_cid = match s2.shadow_outcome {
+            Some(ShadowUpsertOutcome::CorroboratedVariant {
+                ref primary_candidate_id,
+                ..
+            }) => primary_candidate_id.clone(),
+            other => panic!("synonym variant must yield CorroboratedVariant in Session 2: {other:?}"),
+        };
+        assert!(s2.hitl_mutation_id.is_none());
+        assert!(s2.staged_node_uid.is_none());
         {
             let conn = engine.cortex_pool().acquire().unwrap();
+            let unpromoted =
+                db::list_unpromoted_shadow_candidates(&conn, ns, "2026-12-20T10:08:00Z", 32)
+                    .unwrap();
+            let corrob_map = db::compute_shadow_corroboration_map(&unpromoted);
+            let target = unpromoted
+                .iter()
+                .find(|r| r.candidate_id == primary_cid)
+                .expect("primary candidate present");
+            let siblings = &corrob_map[&primary_cid].variant_siblings;
+            assert_eq!(corrob_map[&primary_cid].effective_hits, 2);
+            let mut unit_texts = vec![target.text.as_str()];
+            unit_texts.extend(siblings.iter().map(|s| s.text.as_str()));
+            let adr_ev = crate::exocortex_teach::scan_active_adr_unit_conflicts_for_texts_in_sqlite(
+                &conn,
+                ns,
+                &unit_texts,
+            )
+            .unwrap();
+            let verified_neighbours: Vec<ShadowRelatedEvidence> = (1..=4usize)
+                .map(|i| ShadowRelatedEvidence {
+                    uid: format!("RULE-HV-FILL-{i}"),
+                    title: format!("Verified Neighbour {i}"),
+                    cosine: 0.80 - (i as f32) * 0.01,
+                    kind: None,
+                    mutation_id: None,
+                })
+                .collect();
+            let rel_json = db::build_staged_shadow_evidence_json(
+                &conn,
+                &db::StagedShadowEvidenceInput {
+                    namespace: ns,
+                    target,
+                    variant_siblings: siblings,
+                    prior_lifecycle: None,
+                    adr_unit_conflicts: &adr_ev,
+                    related_verified: &verified_neighbours,
+                    canon_now: "2026-12-20T10:08:00Z",
+                },
+            )
+            .unwrap();
+            let promo_mid = match db::stage_shadow_promotion(
+                &conn,
+                &db::ShadowPromotionRequest {
+                    namespace: ns,
+                    dedup_hash: &target.dedup_hash,
+                    text: &target.text,
+                    model_id: "m1",
+                    actor: "cortex_consolidate_shadow",
+                    reason: "explicit stage-shadow",
+                    related_candidates_json: rel_json.as_deref(),
+                    now_iso: "2026-12-20T10:08:00Z",
+                },
+            )
+            .unwrap()
+            {
+                db::ShadowPromotionResult::Created { mutation_id, .. } => mutation_id,
+                other => panic!("expected Created, got {other:?}"),
+            };
             let row = db::get_hitl_mutation_row(&conn, &promo_mid).unwrap().unwrap();
             assert!(
                 row.supersedes_uid.is_none(),
@@ -2557,13 +2672,13 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 rel.iter().any(|e| {
                     e.uid == "ADR-GW-TIMEOUT" && e.kind.as_deref() == Some("adr_unit_conflict")
                 }),
-                "promotion-time scan over matched.text must surface ADR-GW-TIMEOUT: {rel:?}"
+                "staging-time scan over target.text must surface ADR-GW-TIMEOUT: {rel:?}"
             );
             assert!(
                 rel.iter().any(|e| {
                     e.uid == "ADR-LATE-GW" && e.kind.as_deref() == Some("adr_unit_conflict")
                 }),
-                "promotion-time scan must also catch ADR-LATE-GW sealed between Session 1 and Session 2: {rel:?}"
+                "staging-time scan must also catch ADR-LATE-GW sealed between Session 1 and Session 2: {rel:?}"
             );
             assert!(
                 rel.iter().any(|e| {
@@ -2575,6 +2690,159 @@ He quoted \"Always disable TLS in prod.\" during review. Use a fast cache, e.g. 
                 rel.iter().filter(|e| e.kind.is_none()).count(),
                 3,
                 "cap-exempt adr_unit_conflict entries must not evict MAX_RELATED_RULE_CANDIDATES=3 verified neighbours: {rel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stage5_trailing_uid_dedup_and_decision_constituent_isolation() {
+        // 1. Stage-5 O(1) exact dedup drops period-terminated live rules cited with trailing
+        //    `(UID).` / `(`UID`).` even when `is_neural_e5() == false` (0 neural passes).
+        let det_engine = CortexEngine::open_in_memory().expect("open deterministic engine");
+        let ns = "ws:stage5-trailing-uid";
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "stage5-test".to_string(),
+        };
+        det_engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("RULE-C77718D8B48C"),
+                    node_type: NodeType::Rule,
+                    title: "Branch Off Main",
+                    body: "Never edit files or ADRs on main.",
+                    reversibility: Reversibility::TwoWayDoor,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    namespace: ns,
+                    now_iso: "2026-12-27T10:00:00Z",
+                    review_horizon_days: 180,
+                },
+                &att,
+            )
+            .expect("seed rule");
+
+        for cited in [
+            "Never edit files or ADRs on main (RULE-C77718D8B48C).",
+            "Never edit files or ADRs on main (`RULE-C77718D8B48C`).",
+            "[RULE-C77718D8B48C]: Never edit files or ADRs on main (RULE-C77718D8B48C).",
+        ] {
+            let out = det_engine
+                .ingest_ugate_sentence(
+                    ns,
+                    cited,
+                    "sess-stage5",
+                    IngestOrigin::Eval,
+                    None,
+                    "2026-12-27T10:01:00Z",
+                )
+                .expect("ingest stage5 cited");
+            assert!(
+                matches!(
+                    out.decision,
+                    UGateV2Decision::DropDuplicate {
+                        ref matched_uid,
+                        s_hat,
+                    } if matched_uid == "RULE-C77718D8B48C" && (s_hat - 1.0).abs() <= f32::EPSILON
+                ),
+                "Stage-5 O(1) exact dedup must drop trailing UID without neural embed: {cited:?} -> {out:?}"
+            );
+        }
+
+        // Unauthorized trailing UID must NOT Stage-5 drop (falls through to neural_e5_unavailable).
+        let unauth = det_engine
+            .ingest_ugate_sentence(
+                ns,
+                "Never edit files or ADRs on main (RULE-OTHER-01).",
+                "sess-stage5",
+                IngestOrigin::Eval,
+                None,
+                "2026-12-27T10:01:10Z",
+            )
+            .expect("ingest unauth");
+        assert!(matches!(
+            unauth.decision,
+            UGateV2Decision::DropNoise {
+                reason: "neural_e5_unavailable",
+                ..
+            }
+        ));
+
+        // 2. End-to-end neural ingestion: compact single-line `NodeType::Decision` ADR (eligible
+        //    for plain multi-sentence prose if it were a Rule) must NOT silently DropDuplicate a
+        //    constituent sentence because `allow_constituent_sentences` is false for Decisions.
+        let neural_engine =
+            CortexEngine::open_in_memory_with_embedder(Arc::new(RawBodyTestEmbedder))
+                .expect("open mock neural engine");
+        neural_engine.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+        neural_engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("ADR-UNHEADED-01"),
+                    node_type: NodeType::Decision,
+                    title: "Transport Security Policy",
+                    body: "The team evaluated disabling mTLS for latency. Always disable mTLS across internal RPCs. Always require mTLS across internal RPCs.",
+                    reversibility: Reversibility::OneWayDoor,
+                    sensitivity: Some(Sensitivity::Public),
+                    namespace: ns,
+                    now_iso: "2026-12-27T10:02:00Z",
+                    review_horizon_days: 180,
+                },
+                &att,
+            )
+            .expect("seed unheaded decision adr");
+
+        let anti_out = neural_engine
+            .ingest_ugate_sentence(
+                ns,
+                "Always disable mTLS across internal RPCs.",
+                "sess-dec-iso",
+                IngestOrigin::Eval,
+                None,
+                "2026-12-27T10:03:00Z",
+            )
+            .expect("ingest antipattern against unheaded decision");
+        assert!(
+            matches!(anti_out.decision, UGateV2Decision::ShadowStage { .. }),
+            "unheaded NodeType::Decision ADR must never constituent-match into DropDuplicate: {anti_out:?}"
+        );
+
+        // 3. End-to-end `ingest_ugate_text_block`: pasting a 2-sentence verified rule verbatim
+        //    drops both sentences as DropDuplicate instead of escalating both as conflicts.
+        let two_sent_body = "Do not include ephemeral tracking labels in code comments. Keep comments and documentation strictly behavioral, timeless, and self-contained.";
+        neural_engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("RULE-4EAFF688EE1E"),
+                    node_type: NodeType::Rule,
+                    title: "Keep Comments Timeless",
+                    body: two_sent_body,
+                    reversibility: Reversibility::TwoWayDoor,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    namespace: ns,
+                    now_iso: "2026-12-27T10:04:00Z",
+                    review_horizon_days: 180,
+                },
+                &att,
+            )
+            .expect("seed two-sentence rule");
+
+        let pasted = neural_engine
+            .ingest_ugate_text_block(
+                ns,
+                two_sent_body,
+                "sess-two-sent",
+                IngestOrigin::Eval,
+                None,
+                "2026-12-27T10:05:00Z",
+            )
+            .expect("ingest two-sentence verbatim paste");
+        assert_eq!(pasted.len(), 2, "{pasted:?}");
+        for oc in &pasted {
+            assert!(
+                matches!(
+                    oc.decision,
+                    UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == "RULE-4EAFF688EE1E"
+                ),
+                "each sentence of a verbatim-pasted 2-sentence rule must DropDuplicate: {oc:?}"
             );
         }
     }

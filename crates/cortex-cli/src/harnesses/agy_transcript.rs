@@ -396,11 +396,11 @@ pub fn is_user_transcript_turn(obj: &serde_json::Map<String, Value>) -> bool {
 }
 
 fn extract_text_from_parts_array(parts: &[Value]) -> Option<String> {
-    let mut joined = Vec::new();
+    let mut raw_parts = Vec::new();
     for part in parts {
         if let Some(s) = part.as_str() {
-            if let Some(clean) = sanitize_transcript_utterance_text(s) {
-                joined.push(clean);
+            if !s.trim().is_empty() {
+                raw_parts.push(s);
             }
             continue;
         }
@@ -429,12 +429,14 @@ fn extract_text_from_parts_array(parts: &[Value]) -> Option<String> {
             .get("text")
             .or_else(|| pm.get("content"))
             .and_then(Value::as_str)
-            && let Some(clean) = sanitize_transcript_utterance_text(txt)
+            && !txt.trim().is_empty()
         {
-            joined.push(clean);
+            raw_parts.push(txt);
         }
     }
-    (!joined.is_empty()).then(|| joined.join("\n"))
+    (!raw_parts.is_empty())
+        .then(|| sanitize_transcript_utterance_text(&raw_parts.join("\n")))
+        .flatten()
 }
 
 pub(crate) fn extract_antigravity_user_utterance(obj: &serde_json::Map<String, Value>) -> Option<String> {
@@ -444,10 +446,8 @@ pub(crate) fn extract_antigravity_user_utterance(obj: &serde_json::Map<String, V
     let container = obj.get("message").and_then(Value::as_object).unwrap_or(obj);
     for key in ["content", "parts", "text", "message", "userInput"] {
         match container.get(key) {
-            Some(Value::String(s)) => {
-                if let Some(clean) = sanitize_transcript_utterance_text(s) {
-                    return Some(clean);
-                }
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                return sanitize_transcript_utterance_text(s);
             }
             Some(Value::Array(parts)) => {
                 return extract_text_from_parts_array(parts);
@@ -631,6 +631,10 @@ mod tests {
             r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-21T20:00:00Z","content":"Always store money as integer cents."}"#,
             r#"{"source":"USER_EXPLICIT","content":"Never bypass O_NOFOLLOW checks on transcript opens."}"#,
             r#"{"source":"user_explicit","type":"USER_INPUT","tool_calls":[],"thinking":"","content":"Keep empty tool metadata from dropping user turns."}"#,
+            r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nAlways validate webhook signatures.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-27T22:00:00+03:00.\n</ADDITIONAL_METADATA><USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection`. No need to comment on this change.\n</USER_SETTINGS_CHANGE>"}"#,
+            r#"{"type":"message","message":{"role":"user","parts":[{"type":"text","text":"<USER_REQUEST>\nAlways enforce mTLS across multi-part turns.\n</USER_REQUEST>"},{"type":"text","text":"<WORKSPACE_RUNTIME_STATE>Hidden sibling notice.</WORKSPACE_RUNTIME_STATE>"}]}}"#,
+            r#"{"type":"message","message":{"role":"user","parts":[{"type":"text","text":"<USER_SETTINGS_CHANGE>Model switched"},{"type":"text","text":"tail.</USER_SETTINGS_CHANGE>\nAlways pin digests."}]}}"#,
+            r#"{"type":"message","message":{"role":"user","parts":[{"type":"text","text":"Always validate webhook HMACs."},{"type":"text","text":"<system-reminder>\nHarness hook context.\n</system-reminder>"}]}}"#,
         ]
         .join("\n");
         assert_eq!(
@@ -639,10 +643,15 @@ mod tests {
                 "Always store money as integer cents.",
                 "Never bypass O_NOFOLLOW checks on transcript opens.",
                 "Keep empty tool metadata from dropping user turns.",
+                "Always validate webhook signatures.",
+                "Always enforce mTLS across multi-part turns.",
+                "Always pin digests.",
+                "Always validate webhook HMACs.",
             ]
         );
 
         let negative_chunk = [
+            r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_SETTINGS_CHANGE>\nIf reporting what model you are, please use a human readable name.\n</USER_SETTINGS_CHANGE>","text":"Fallback text must not resurrect stripped content."}"#,
             r#"{"step_index":1,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-21T20:00:01Z","content":"System injected prompt must drop.","truncated_fields":["content"]}"#,
             r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","thinking":"internal thought","tool_calls":[{"name":"run_command"}],"content":"Model planner turn must drop."}"#,
             r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","exit_code":0,"content":"Tool output generic turn must drop."}"#,

@@ -1,22 +1,14 @@
-//! Conflict escalation staging, deterministic `PROVISIONAL` dedup UID enumeration, unit-normalized
-//! verbatim matching, and related review-evidence merging helpers for passive U-Gate v2 ingestion.
+//! Conflict escalation staging, deterministic `PROVISIONAL` dedup UID enumeration, and related
+//! review-evidence merging helpers for passive U-Gate v2 ingestion.
 
 #![forbid(unsafe_code)]
 
 use super::IngestOrigin;
-use super::prefilter_structural::{
-    is_authorized_uid_prefix_for_target, strip_leading_bracketed_uid_prefix,
-};
 use super::route::UGateV2Decision;
-use super::units::{
-    CanonicalUnitParam, canonicalize_units_for_verbatim_eq, extract_canonical_unit_params,
-    unit_params_conflict,
-};
 use crate::db::shadow_ops::ShadowInsertPolicy;
-use crate::db::shadow_ops::cooldown::shadow_cooldown_deferred_sqlite_err;
 use crate::db::{
-    self, SHADOW_RECENT_REJECTED_SCAN_LIMIT, ShadowRelatedEvidence, ShadowSemanticScanState,
-    ShadowUpsertCheckedOutcome, ShadowUpsertInput, ShadowUpsertOutcome, UGateIngestGuard,
+    self, ShadowRelatedEvidence, ShadowSemanticScanState, ShadowUpsertCheckedOutcome,
+    ShadowUpsertInput,
 };
 use crate::rcu::IndexedNode;
 use crate::schema::{
@@ -43,8 +35,6 @@ pub(super) struct DeferredShadowStage {
     pub(super) dedup_hex: String,
     pub(super) rule_score: f32,
     pub(super) match_qvec: Vec<f32>,
-    pub(super) related_evidence: Vec<ShadowRelatedEvidence>,
-    pub(super) constitutional_conflict_uid: Option<String>,
 }
 
 pub(super) fn is_non_retryable_stage_constraint_error(err: &rusqlite::Error) -> bool {
@@ -61,69 +51,6 @@ pub(super) fn is_non_retryable_stage_constraint_error(err: &rusqlite::Error) -> 
         && !msg.contains("SHADOW_COOLDOWN_SCAN_DEFERRED")
 }
 
-pub(crate) fn is_unit_normalized_verbatim_match(
-    canonical_sentence: &str,
-    event_units: &[CanonicalUnitParam],
-    title: &str,
-    body: &str,
-) -> bool {
-    let title = title.trim();
-    let body = body.trim();
-    let combined = if !title.is_empty() && !body.is_empty() {
-        let clean_title = if title.ends_with('.') && !title.ends_with("..") {
-            title.strip_suffix('.').unwrap_or(title).trim_end()
-        } else {
-            title
-        };
-        Some(format!("{clean_title}. {body}"))
-    } else {
-        None
-    };
-    let cand_text: &str = match (&combined, body.is_empty(), title.is_empty()) {
-        (Some(c), _, _) => c.as_str(),
-        (None, false, _) => body,
-        (None, true, false) => title,
-        (None, true, true) => return false,
-    };
-    // Enforce candidate-wide unit parity (title + body) matching `route_ugate_v2` so a unit
-    // constraint in `title` can never be silently dropped on a `body`-only match (`ADR-0015` §1).
-    if unit_params_conflict(event_units, &extract_canonical_unit_params(cand_text)) {
-        return false;
-    }
-    if !body.is_empty() {
-        canonical_sentence == canonicalize_units_for_verbatim_eq(body)
-            || combined
-                .as_deref()
-                .is_some_and(|c| canonical_sentence == canonicalize_units_for_verbatim_eq(c))
-    } else {
-        canonical_sentence == canonicalize_units_for_verbatim_eq(title)
-    }
-}
-
-/// Evaluate canonical unit-normalized verbatim equivalence against a live node (`cand_uid`,
-/// `title`, `body`), also matching inputs prefixed with an authorized bracketed UID tag (such as
-/// `[AX-001]: <body>` or `[RULE-C77718D8B48C]: <body>`) without stripping semantic/negation tags
-/// or weakening `ADR-0015` §1 unit and polarity checks.
-pub(crate) fn is_unit_normalized_verbatim_match_for_uid(
-    sentence: &str,
-    cand_uid: &str,
-    title: &str,
-    body: &str,
-) -> bool {
-    let raw_units = extract_canonical_unit_params(sentence);
-    let raw_canon = canonicalize_units_for_verbatim_eq(sentence);
-    if is_unit_normalized_verbatim_match(&raw_canon, &raw_units, title, body) {
-        return true;
-    }
-    if let Some((tag_uid, stripped)) = strip_leading_bracketed_uid_prefix(sentence)
-        && is_authorized_uid_prefix_for_target(tag_uid, cand_uid)
-    {
-        let stripped_units = extract_canonical_unit_params(stripped);
-        let stripped_canon = canonicalize_units_for_verbatim_eq(stripped);
-        return is_unit_normalized_verbatim_match(&stripped_canon, &stripped_units, title, body);
-    }
-    false
-}
 
 pub(super) fn merge_related_review_evidence(
     top_hv: &[(IndexedNode, f32)],
@@ -212,23 +139,20 @@ pub(super) fn deterministic_provisional_dedup_uids(namespace: &str, dedup_hex: &
     db::shadow_ops::deterministic_lifecycle_uids(namespace, dedup_hex)
 }
 
-/// Execute shadow-buffer staging or corroboration for a classified `ShadowStage` task under
-/// `insert_policy`, preserving out-of-lock semantic rejection scans and non-retryable constraint
-/// fault isolation.
+/// Execute strictly buffer-only Tier-2 shadow staging or corroboration for a classified
+/// `ShadowStage` task under `insert_policy` (`ADR-20261227-E037AA`), performing zero Tier-1 writes
+/// and preserving non-retryable constraint fault isolation.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_shadow_stage_with_policy(
     engine: &CortexEngine,
     task: DeferredShadowStage,
     namespace: &str,
     eff_sess: &str,
-    is_verified_sess: bool,
     is_subagent: bool,
     origin: &IngestOrigin,
     origin_trace_id: Option<&str>,
     now_iso: &str,
-    canon_now: &str,
     insert_policy: ShadowInsertPolicy,
-    guard: &UGateIngestGuard<'_>,
 ) -> rusqlite::Result<UGateIngestOutcome> {
     let upsert_input = ShadowUpsertInput {
         namespace,
@@ -242,174 +166,25 @@ pub(super) fn execute_shadow_stage_with_policy(
         model_id: engine.embedder.model_id(),
         now_iso,
         source: Some(origin.as_str()),
-        related_verified: &task.related_evidence,
-        constitutional_conflict_uid: task.constitutional_conflict_uid.as_deref(),
+        related_verified: &[],
+        constitutional_conflict_uid: None,
     };
-    let upsert_res: rusqlite::Result<(ShadowUpsertOutcome, usize)> =
-        if is_subagent || !is_verified_sess {
-            let conn = engine.cortex_pool.acquire()?;
-            match db::shadow_ops::upsert_or_corroborate_shadow_candidate_checked_with_policy(
-                &conn,
-                &upsert_input,
-                ShadowSemanticScanState::DeterministicOnly,
-                insert_policy,
-            )? {
-                ShadowUpsertCheckedOutcome::Done(out, skips) => Ok((out, skips)),
-                ShadowUpsertCheckedOutcome::NeedsSemanticScan { .. } => {
-                    unreachable!("DeterministicOnly never requests semantic rescan")
-                }
-            }
-        } else {
-            let mut preview: Option<(String, String, Vec<u8>)> = {
-                let conn = engine.cortex_pool.acquire()?;
-                db::preview_shadow_promotion_candidate(
-                    &conn,
-                    namespace,
-                    &task.dedup_hex,
-                    &task.raw_display,
-                    &task.match_qvec,
-                    canon_now,
-                    eff_sess,
-                )?
-            };
-            let mut final_res: Option<rusqlite::Result<(ShadowUpsertOutcome, usize)>> = None;
-            for _attempt in 0..2 {
-                let checked_res =
-                    if let Some((ref cand_id, ref cand_text, ref cand_emb_q8)) = preview {
-                        let recent_rejected = {
-                            let conn = engine.cortex_pool.acquire()?;
-                            db::list_recent_rejected_provisional_nodes(
-                                &conn,
-                                namespace,
-                                SHADOW_RECENT_REJECTED_SCAN_LIMIT,
-                            )?
-                        };
-                        let decoded_matched =
-                            db::decode_embedding_q8(cand_emb_q8, task.match_qvec.len());
-                        let mut texts: Vec<&str> = Vec::with_capacity(2);
-                        texts.push(&task.raw_display);
-                        if cand_text.as_str() != task.raw_display.as_str() {
-                            texts.push(cand_text.as_str());
-                        }
-                        let mut embs: Vec<&[f32]> = Vec::with_capacity(2);
-                        embs.push(&task.match_qvec);
-                        if let Some(ref dec) = decoded_matched {
-                            embs.push(dec.as_slice());
-                        }
-                        let semantic_matches = db::scan_semantic_rejected_matches_out_of_lock(
-                            &recent_rejected,
-                            &texts,
-                            &embs,
-                            engine.embedder.as_ref(),
-                            &engine.rejected_body_embed_cache,
-                            guard,
-                        )
-                        .map_err(|reason| shadow_cooldown_deferred_sqlite_err(&reason))?;
-                        // Scan active Decision ADRs strictly at promotion time across BOTH the
-                        // persisted Session-1 matched text and Session-2 incoming text so newly
-                        // sealed ADRs and cross-lingual/synonym variants are always caught.
-                        let mut adr_texts: Vec<&str> = Vec::with_capacity(2);
-                        adr_texts.push(cand_text.as_str());
-                        if task.raw_display.as_str() != cand_text.as_str() {
-                            adr_texts.push(task.raw_display.as_str());
-                        }
-                        let adr_unit_ev =
-                            crate::exocortex_teach::scan_active_adr_unit_conflicts_for_texts(
-                                &engine.rcu,
-                                namespace,
-                                &adr_texts,
-                            );
-                        let combined_related = if adr_unit_ev.is_empty() {
-                            None
-                        } else {
-                            Some(prepend_cap_exempt_evidence(
-                                adr_unit_ev,
-                                task.related_evidence.clone(),
-                            ))
-                        };
-                        let promo_input = ShadowUpsertInput {
-                            namespace,
-                            dedup_hash: &task.dedup_hex,
-                            text: &task.raw_display,
-                            decision_score: f64::from(task.rule_score),
-                            embedding_f32: &task.match_qvec,
-                            session_id: eff_sess,
-                            is_subagent,
-                            origin_trace_id,
-                            model_id: engine.embedder.model_id(),
-                            now_iso,
-                            source: Some(origin.as_str()),
-                            related_verified: combined_related
-                                .as_deref()
-                                .unwrap_or(task.related_evidence.as_slice()),
-                            constitutional_conflict_uid: task
-                                .constitutional_conflict_uid
-                                .as_deref(),
-                        };
-                        let conn = engine.cortex_pool.acquire()?;
-                        db::shadow_ops::upsert_or_corroborate_shadow_candidate_checked_with_policy(
-                            &conn,
-                            &promo_input,
-                            ShadowSemanticScanState::Scanned {
-                                expected_candidate_id: Some(cand_id.as_str()),
-                                matches: &semantic_matches,
-                            },
-                            insert_policy,
-                        )
-                    } else {
-                        let conn = engine.cortex_pool.acquire()?;
-                        db::shadow_ops::upsert_or_corroborate_shadow_candidate_checked_with_policy(
-                            &conn,
-                            &upsert_input,
-                            ShadowSemanticScanState::RequireScanBeforePromote,
-                            insert_policy,
-                        )
-                    };
-                match checked_res {
-                    Ok(ShadowUpsertCheckedOutcome::Done(out, q8_skips)) => {
-                        final_res = Some(Ok((out, q8_skips)));
-                        break;
-                    }
-                    Ok(ShadowUpsertCheckedOutcome::NeedsSemanticScan {
-                        candidate_id,
-                        text,
-                        embedding_q8,
-                    }) => {
-                        preview = Some((candidate_id, text, embedding_q8));
-                    }
-                    Err(err) => {
-                        final_res = Some(Err(err));
-                        break;
-                    }
-                }
-            }
-            final_res.unwrap_or_else(|| {
-                Err(shadow_cooldown_deferred_sqlite_err(
-                    "concurrent_promotion_race_exhausted",
-                ))
-            })
-        };
+    let conn = engine.cortex_pool.acquire()?;
+    let upsert_res = db::shadow_ops::upsert_or_corroborate_shadow_candidate_checked_with_policy(
+        &conn,
+        &upsert_input,
+        ShadowSemanticScanState::DeterministicOnly,
+        insert_policy,
+    );
 
-    let (
-        mut staged_node_uid,
-        mut hitl_mutation_id,
-        mut shadow_outcome,
-        mut stage_error,
-        mut shadow_q8_decode_skips,
-    ) = (None, None, None, None, 0usize);
+    let (mut shadow_outcome, mut stage_error, mut shadow_q8_decode_skips) = (None, None, 0usize);
     match upsert_res {
-        Ok((out, q8_skips)) => {
+        Ok(ShadowUpsertCheckedOutcome::Done(out, q8_skips)) => {
             shadow_q8_decode_skips = q8_skips;
-            if let ShadowUpsertOutcome::PromotedToHitl {
-                ref node_uid,
-                ref mutation_id,
-                ..
-            } = out
-            {
-                staged_node_uid = Some(node_uid.clone());
-                hitl_mutation_id = Some(mutation_id.clone());
-            }
             shadow_outcome = Some(out);
+        }
+        Ok(ShadowUpsertCheckedOutcome::NeedsSemanticScan { .. }) => {
+            unreachable!("buffer-only passive ShadowStage never requests semantic rescan")
         }
         Err(err) if is_non_retryable_stage_constraint_error(&err) => {
             stage_error = Some(err.to_string());
@@ -421,8 +196,8 @@ pub(super) fn execute_shadow_stage_with_policy(
         decision: UGateV2Decision::ShadowStage {
             rule_score: task.rule_score,
         },
-        staged_node_uid,
-        hitl_mutation_id,
+        staged_node_uid: None,
+        hitl_mutation_id: None,
         shadow_outcome,
         stage_error,
         conflict_suppression: None,

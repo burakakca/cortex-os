@@ -62,7 +62,7 @@ To prevent documentation drift, each cross-cutting topic has **one canonical own
 | **`policy.lock.json` v1.3, `parent_controls_floor` & Team Schemas** | [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) |
 | **Epistemic Trust Tiers, U-Gate v2 Policy & Quantitative Eval Gates** | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) |
 | **Contributor DCO, Modularity Ratchet & PR Gates** | [Contributing Guide](../CONTRIBUTING.md) |
-| **Complete Sealed ADR Registry (`ADR-0001..ADR-20261227-84F0B9`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
+| **Complete Sealed ADR Registry (`ADR-0001..ADR-20261227-E037AA`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
 
 </details>
 
@@ -73,7 +73,7 @@ To prevent documentation drift, each cross-cutting topic has **one canonical own
 Sealed `HUMAN_VERIFIED` ADRs in `docs/adr/` document every major architectural decision in CORTEX-OS itself and are strictly append-only and cryptographically immutable (`stamped_blake3` / `cortex_bound_blake3`). This section is the **sole** canonical ADR registry across all living documentation.
 
 <details>
-<summary><strong>Browse all 70 sealed ADRs (ADR-0001 .. ADR-20261227-84F0B9)</strong></summary>
+<summary><strong>Browse all 71 sealed ADRs (ADR-0001 .. ADR-20261227-E037AA)</strong></summary>
 
 | UID | Release | Summary |
 | :--- | :---: | :--- |
@@ -147,5 +147,6 @@ Sealed `HUMAN_VERIFIED` ADRs in `docs/adr/` document every major architectural d
 | [ADR-20261227-23206D](./adr/ADR-20261227-23206D-ci-check-sarif-adr-attribution.md) | `v3.23.0` | Hardened `cortex ci-check` `SARIF 2.1.0` & JSON governing-ADR attribution verified lazily from `<effective_base>` with `H12` suppression |
 | [ADR-20261227-EB62D3](./adr/ADR-20261227-EB62D3-direct-snap-rejected-options-and-draft-depends-on.md) | `v3.23.0` | Direct-snapshot rejected-option Steelman recall (bypassing distillation, DF/IDF-gated) & Stage-5 draft `depends_on:` audit parity |
 | [ADR-20261227-84F0B9](./adr/ADR-20261227-84F0B9-zero-write-vanilla-adr-onboarding-and-import.md) | `v3.23.0` | Zero-write `--vanilla` ADR health/portal onboarding for existing Nygard/MADR repos, confined `--dir` & human-only `cortex adr import` |
+| [ADR-20261227-E037AA](./adr/ADR-20261227-E037AA-buffer-only-passive-shadow-and-inbox-signal.md) | `v3.23.0` | Buffer-only passive Tier-2 shadow corroboration (`0` passive Tier-1 writes), zero-model Q8 clustering, explicit `--stage-shadow` & quiet `cortex inbox` footer |
 
 </details>

@@ -501,3 +501,113 @@ fn overview_for_namespace_scoped_filters_local_and_provisional_rules_and_propaga
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn shadow_query_clusters_full_namespace_before_truncating_isolates_namespaces_and_redacts() {
+    use cortex_core::db::shadow_ops::encode_embedding_q8;
+
+    let base = std::env::temp_dir().join(format!(
+        "cx_admin_shadow_corrob_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("mkdir");
+    let cortex_db = base.join("cortex.sqlite");
+    let ns_a = "ws:admin_shadow_a";
+    let ns_b = "ws:admin_shadow_b";
+
+    {
+        let engine = CortexEngine::open(&cortex_db, None, None, None, 2).expect("open engine");
+        let conn = engine.cortex_pool().acquire().expect("conn");
+
+        let mk_basis = |idx: usize| -> Vec<u8> {
+            let mut v = vec![0.0f32; 32];
+            v[idx] = 1.0;
+            encode_embedding_q8(&v).unwrap()
+        };
+        let q8_var = mk_basis(0);
+        let q8_cross = mk_basis(1);
+
+        // Seed 3 high-score orthogonal single-hit rows (`0.95..0.97`) + 2 lower-score (`0.70`,
+        // `0.71`) distinct-session paraphrase siblings in `ns_a`.
+        for i in 0..3usize {
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 1, NULL,
+                           '2026-11-01T00:00:00Z', '2026-11-02T00:00:00Z', '2026-11-25T00:00:00Z')",
+                rusqlite::params![
+                    format!("SHAD-HI-{i}"),
+                    ns_a,
+                    format!("hhi-{i}"),
+                    format!("High score single-hit {i}"),
+                    0.95 + (i as f64) * 0.01,
+                    mk_basis(10 + i),
+                    format!("vt:hi-secret-session-{i:04}"),
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO shadow_rule_candidates (
+                 candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                 first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                 created_at, updated_at, expires_at
+             ) VALUES
+             ('SHAD-LOW-VAR-1', ?1, 'hlv-1', 'Sensitive local paraphrase one.', 0.70, ?2,
+              'vt:secret-pair-s1', 'vt:secret-pair-s1', 1, NULL,
+              '2026-11-01T00:00:00Z', '2026-11-02T00:00:00Z', '2026-11-25T00:00:00Z'),
+             ('SHAD-LOW-VAR-2', ?1, 'hlv-2', 'Sensitive local paraphrase two.', 0.71, ?2,
+              'vt:secret-pair-s2', 'vt:secret-pair-s2', 1, NULL,
+              '2026-11-01T00:00:00Z', '2026-11-02T00:00:00Z', '2026-11-25T00:00:00Z'),
+             ('SHAD-CROSS-A', ?1, 'hca', 'Cross-ns vector row A.', 0.80, ?3,
+              'vt:secret-cross-s1', 'vt:secret-cross-s1', 1, NULL,
+              '2026-11-01T00:00:00Z', '2026-11-02T00:00:00Z', '2026-11-25T00:00:00Z'),
+             ('SHAD-CROSS-B', ?4, 'hcb', 'Cross-ns vector row B.', 0.81, ?3,
+              'vt:secret-cross-s2', 'vt:secret-cross-s2', 1, NULL,
+              '2026-11-01T00:00:00Z', '2026-11-02T00:00:00Z', '2026-11-25T00:00:00Z')",
+            rusqlite::params![ns_a, q8_var, q8_cross, ns_b],
+        )
+        .unwrap();
+    }
+
+    let store = AdminReadStore::open(&cortex_db, None, None).expect("open store");
+    let now = "2026-11-10T00:00:00Z";
+
+    // 1. `Some(ns_a)` with `limit = 2 < 256` clusters the full namespace before truncating, so the
+    //    2 lower-score variant rows (`effective_hits == 2`) outrank the 3 high-score single-hit rows.
+    let top2 = store
+        .list_shadow_candidates_for_namespace(Some(ns_a), now, false, 2)
+        .expect("list top2");
+    assert_eq!(top2.len(), 2);
+    assert_eq!(top2[0].candidate_id, "SHAD-LOW-VAR-2");
+    assert_eq!(top2[0].hit_count, 2);
+    assert_eq!(top2[1].candidate_id, "SHAD-LOW-VAR-1");
+    assert_eq!(top2[1].hit_count, 2);
+
+    // 2. `redact_local_only = true` replaces excerpts with `[REDACTED: local_only]` and DTO omits
+    //    raw session IDs and `embedding_q8`.
+    let redacted = store
+        .list_shadow_candidates_for_namespace(Some(ns_a), now, true, 2)
+        .expect("list redacted");
+    assert!(redacted.iter().all(|i| i.excerpt == REDACTED_LOCAL_ONLY_BODY));
+    let rendered = format!("{redacted:?}");
+    assert!(!rendered.contains("Sensitive local paraphrase"));
+    assert!(!rendered.contains("secret-pair-s1"));
+    assert!(!rendered.contains("embedding_q8"));
+
+    // 3. `None` (multi-namespace) strictly isolates namespaces: `SHAD-CROSS-A` (ns_a) and
+    //    `SHAD-CROSS-B` (ns_b) share the identical vector `q8_cross` with distinct sessions, yet
+    //    MUST remain at `hit_count == 1` each.
+    let all = store
+        .list_shadow_candidates_for_namespace(None, now, false, 20)
+        .expect("list all namespaces");
+    let cross_a = all.iter().find(|i| i.candidate_id == "SHAD-CROSS-A").unwrap();
+    let cross_b = all.iter().find(|i| i.candidate_id == "SHAD-CROSS-B").unwrap();
+    assert_eq!(cross_a.hit_count, 1, "cross-namespace pair must not corroborate");
+    assert_eq!(cross_b.hit_count, 1, "cross-namespace pair must not corroborate");
+
+    let _ = fs::remove_dir_all(&base);
+}

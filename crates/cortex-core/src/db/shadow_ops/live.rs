@@ -284,6 +284,31 @@ pub fn count_expired_shadow_candidates(
     Ok(count.max(0) as usize)
 }
 
+/// Strictly read-only count of active (`expires_at > canon_now`) `shadow_rule_candidates` rows
+/// scoped to verified `namespace` (including both promoted and unpromoted rows).
+pub fn count_active_shadow_candidates(
+    conn: &Connection,
+    namespace: &str,
+    now_iso: &str,
+) -> rusqlite::Result<usize> {
+    let ns = namespace.trim();
+    if ns.is_empty() {
+        return Err(msg_err_to_sqlite(
+            "NAMESPACE_BOLA_DENIED: count_active_shadow_candidates requires verified non-empty namespace",
+        ));
+    }
+    let canon_now = canonicalize_shadow_utc_iso(now_iso)?;
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*)
+         FROM shadow_rule_candidates
+         WHERE namespace = ?1
+           AND expires_at > ?2",
+        params![ns, canon_now],
+        |row| row.get(0),
+    )?;
+    Ok(count.max(0) as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

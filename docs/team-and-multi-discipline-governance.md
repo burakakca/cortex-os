@@ -4,7 +4,7 @@
 > **Who this is for:** Tech leads and platform teams rolling out multi-person approvals (`_genesis/maintainers.toml`), folder-scoped RBAC and vetoes, immutable `policy.lock.json` ratchets, and multi-sig ADRs. Solo developers do not need this guide—start with [How CORTEX-OS Works](./how-cortex-os-works.md) and [Everyday Workflows](./everyday-workflows.md).
 
 - **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
-- **Governing ADRs:** See the canonical [Sealed Architecture Decision Records (`ADR-0001..ADR-20261227-84F0B9`)](./README.md#sealed-architecture-decision-records).
+- **Governing ADRs:** See the canonical [Sealed Architecture Decision Records (`ADR-0001..ADR-20261227-E037AA`)](./README.md#sealed-architecture-decision-records).
 - **Navigation:** [Home (`README.md`)](../README.md) · [Docs Index](./README.md) · [Getting Started](./product-overview-and-getting-started.md) · [CLI Reference](./features-and-cli-guide.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Integrations & Isolation](./integrations-and-isolation.md)
 
 ---

@@ -139,7 +139,7 @@ fn extract_claude_jsonl_utterances(
                 if has_tool_result {
                     continue;
                 }
-                let mut joined = Vec::new();
+                let mut raw_parts = Vec::new();
                 for block in blocks {
                     let Some(bm) = block.as_object() else {
                         continue;
@@ -149,13 +149,15 @@ fn extract_claude_jsonl_utterances(
                         .and_then(Value::as_str)
                         .is_some_and(|t| t.eq_ignore_ascii_case("text"))
                         && let Some(txt) = bm.get("text").and_then(Value::as_str)
-                        && let Some(clean) = sanitize_user_text(txt)
+                        && !txt.trim().is_empty()
                     {
-                        joined.push(clean);
+                        raw_parts.push(txt);
                     }
                 }
-                if !joined.is_empty() {
-                    out.push(joined.join("\n"));
+                if !raw_parts.is_empty()
+                    && let Some(clean) = sanitize_user_text(&raw_parts.join("\n"))
+                {
+                    out.push(clean);
                 }
             }
             _ => {}
@@ -230,7 +232,7 @@ fn extract_pi_jsonl_utterances(
                 if has_tool {
                     continue;
                 }
-                let mut joined = Vec::new();
+                let mut raw_parts = Vec::new();
                 for block in blocks {
                     let Some(bm) = block.as_object() else {
                         continue;
@@ -240,13 +242,15 @@ fn extract_pi_jsonl_utterances(
                         .and_then(Value::as_str)
                         .is_some_and(|t| t.eq_ignore_ascii_case("text"))
                         && let Some(txt) = bm.get("text").and_then(Value::as_str)
-                        && let Some(clean) = sanitize_user_text(txt)
+                        && !txt.trim().is_empty()
                     {
-                        joined.push(clean);
+                        raw_parts.push(txt);
                     }
                 }
-                if !joined.is_empty() {
-                    out.push(joined.join("\n"));
+                if !raw_parts.is_empty()
+                    && let Some(clean) = sanitize_user_text(&raw_parts.join("\n"))
+                {
+                    out.push(clean);
                 }
             }
             _ => {}
@@ -334,12 +338,14 @@ fn extract_user_text_from_message_obj(
                     .get("text")
                     .or_else(|| pm.get("content"))
                     .and_then(Value::as_str)
-                    && let Some(clean) = sanitize_user_text(txt)
+                    && !txt.trim().is_empty()
                 {
-                    joined.push(clean);
+                    joined.push(txt);
                 }
             }
-            (!joined.is_empty()).then(|| joined.join("\n"))
+            (!joined.is_empty())
+                .then(|| sanitize_user_text(&joined.join("\n")))
+                .flatten()
         }
         _ => None,
     }

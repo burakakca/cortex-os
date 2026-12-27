@@ -11,6 +11,7 @@ use super::prefilter_structural::{
     detect_yaml_frontmatter_end, is_markdown_atx_heading, is_structural_non_prose_line,
     strip_leading_markdown_prefix,
 };
+use super::prefilter_telemetry::detect_padded_cli_table_end;
 use crate::gemini_transcript::GeminiMessageRole;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -76,7 +77,7 @@ fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn is_diff_json_or_stack_line(t: &str) -> bool {
+pub(super) fn is_diff_json_or_stack_line(t: &str) -> bool {
     !t.is_empty()
         && (t.starts_with("diff --git ")
             || t.starts_with("@@ ")
@@ -174,9 +175,11 @@ pub(crate) fn strip_structural_lines(raw_block: &str, strip_inline: bool) -> Str
             idx += 1;
             continue;
         }
-        if trimmed == "---"
-            && let Some(end_idx) = detect_yaml_frontmatter_end(&lines, idx)
-        {
+        let skip_block_end = (trimmed == "---")
+            .then(|| detect_yaml_frontmatter_end(&lines, idx))
+            .flatten()
+            .or_else(|| detect_padded_cli_table_end(&lines, idx));
+        if let Some(end_idx) = skip_block_end {
             for _ in idx..=end_idx {
                 out.push('\n');
             }

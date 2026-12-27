@@ -190,6 +190,66 @@ struct LatencyProbe<'a> {
     sample_vec: &'a mut Option<Vec<f32>>,
 }
 
+fn verify_buffer_only_corroboration_scenario(
+    eng: &CortexEngine,
+    ns: &str,
+    scenario_id: &str,
+    second_text: &str,
+    t1: &cortex_core::UGateIngestOutcome,
+    t2: &cortex_core::UGateIngestOutcome,
+    failures: &mut Vec<String>,
+) -> Result<(bool, bool), String> {
+    let pending_hitl_count: i64 = eng
+        .cortex_pool()
+        .acquire()
+        .map_err(|e| format!("corrob db {scenario_id}: {e}"))?
+        .query_row(
+            "SELECT COUNT(*) FROM pending_hitl_mutations WHERE target_namespace = ?1",
+            rusqlite::params![ns],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("corrob hitl count {scenario_id}: {e}"))?;
+    let corrob_t2_ok = matches!(
+        t2.shadow_outcome,
+        Some(
+            ShadowUpsertOutcome::Corroborated {
+                hit_count: 2,
+                already_promoted_mutation_id: None,
+                ..
+            } | ShadowUpsertOutcome::CorroboratedVariant { .. }
+        )
+    );
+    let passed = matches!(t1.shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. }))
+        && t1.hitl_mutation_id.is_none()
+        && corrob_t2_ok
+        && t2.hitl_mutation_id.is_none()
+        && t2.staged_node_uid.is_none()
+        && pending_hitl_count == 0;
+    if !passed {
+        failures.push(format!(
+            "corrob {scenario_id} buffer-only corroboration failed: t1={t1:?} t2={t2:?} hitl={pending_hitl_count}"
+        ));
+    }
+    let rec = eng
+        .recall_context(&RecallRequest {
+            query: second_text,
+            namespace: ns,
+            egress_mode: "cloud_llm",
+            top_k: 5,
+            token_budget: 2048,
+            now_iso_opt: Some("2026-11-27T12:15:00Z"),
+        })
+        .map_err(|e| format!("corrob recall {scenario_id}: {e}"))?;
+    let leaked = !rec.active_hits.is_empty();
+    if leaked {
+        failures.push(format!(
+            "corrob {scenario_id} leaked shadow recall hits: {:?}",
+            rec.active_hits
+        ));
+    }
+    Ok((passed, !leaked))
+}
+
 fn ingest_passive_case_turn(
     engine: &CortexEngine,
     ns: &str,
@@ -400,33 +460,20 @@ pub fn run_ugate_v2_benchmark_with_embedder(
         } else {
             failures.push(format!("corrob {} AC-06.1 subagent not blocked: {:?}", c.id, t_sub));
         }
-        if matches!(t1.shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. }))
-            && t1.hitl_mutation_id.is_none()
-            && matches!(
-                t2.shadow_outcome,
-                Some(ShadowUpsertOutcome::PromotedToHitl { hit_count: 2, .. })
-            )
-            && t2.hitl_mutation_id.is_some()
-        {
+        let (passed, no_leak) = verify_buffer_only_corroboration_scenario(
+            &eng,
+            &ns,
+            &c.id,
+            &c.second_text,
+            &t1,
+            &t2,
+            &mut failures,
+        )?;
+        if passed {
             corrob_pass += 1;
-        } else {
-            failures.push(format!("corrob {} promotion failed: t1={:?} t2={:?}", c.id, t1, t2));
         }
-        if let Some(ref puid) = t2.staged_node_uid {
-            let rec = eng
-                .recall_context(&RecallRequest {
-                    query: &c.second_text,
-                    namespace: &ns,
-                    egress_mode: "cloud_llm",
-                    top_k: 5,
-                    token_budget: 2048,
-                    now_iso_opt: Some("2026-11-27T12:15:00Z"),
-                })
-                .map_err(|e| format!("corrob recall {}: {e}", c.id))?;
-            if rec.active_hits.iter().any(|h| &h.uid == puid) {
-                zero_leak = false;
-                failures.push(format!("corrob {} leaked provisional uid {}", c.id, puid));
-            }
+        if !no_leak {
+            zero_leak = false;
         }
     }
 

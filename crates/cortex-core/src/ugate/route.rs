@@ -4,11 +4,10 @@
 #![forbid(unsafe_code)]
 
 use super::decision_head::{DecisionHead, DecisionHeadScore, IntentClass};
-use super::ingest_stage::is_unit_normalized_verbatim_match_for_uid;
-use super::prefilter_structural::{
-    is_authorized_uid_prefix_for_target, strip_leading_bracketed_uid_prefix,
-};
 use super::units::{extract_canonical_unit_params, unit_params_conflict};
+use super::verbatim_match::{
+    is_unit_normalized_verbatim_match_for_uid, strip_authorized_uid_affixes_for_target,
+};
 use crate::schema::Sensitivity;
 use serde::{Deserialize, Serialize};
 
@@ -88,14 +87,11 @@ pub fn route_ugate_v2(
     }
 
     let raw_event_units = extract_canonical_unit_params(sentence);
-    let uid_prefix = strip_leading_bracketed_uid_prefix(sentence);
-    let stripped_event_units = uid_prefix.map(|(_, stripped)| extract_canonical_unit_params(stripped));
     let mut best: Option<(&UGateCandidateMatch, bool)> = None;
     for cand in top_verified_candidates.iter().take(5) {
-        let eff_event_units = match (uid_prefix, stripped_event_units.as_deref()) {
-            (Some((tag_uid, _)), Some(su)) if is_authorized_uid_prefix_for_target(tag_uid, &cand.uid) => su,
-            _ => raw_event_units.as_slice(),
-        };
+        let stripped_units = strip_authorized_uid_affixes_for_target(sentence, &cand.uid)
+            .map(extract_canonical_unit_params);
+        let eff_event_units = stripped_units.as_deref().unwrap_or(raw_event_units.as_slice());
         let cand_text = if cand.title.trim().is_empty() { cand.body.clone() } else { format!("{}. {}", cand.title, cand.body) };
         let conflict = unit_params_conflict(eff_event_units, &extract_canonical_unit_params(&cand_text));
         let replace = match best {
@@ -107,7 +103,7 @@ pub fn route_ugate_v2(
 
     let Some((top, unit_conflict)) = best else { return UGateV2Decision::ShadowStage { rule_score: head_score.rule_prob }; };
     let verbatim_eq = top.s_hat_cos >= UGATE_V2_CONFLICT_THRESHOLD
-        && is_unit_normalized_verbatim_match_for_uid(sentence, &top.uid, &top.title, &top.body);
+        && is_unit_normalized_verbatim_match_for_uid(sentence, &top.uid, &top.title, &top.body, true);
     if verbatim_eq { return UGateV2Decision::DropDuplicate { matched_uid: top.uid.clone(), s_hat: top.s_hat_cos }; }
     if top.s_hat_cos >= UGATE_V2_CONFLICT_THRESHOLD {
         return UGateV2Decision::EscalateConflict { related_uid: top.uid.clone(), s_hat: top.s_hat_cos, unit_conflict, rule_score: head_score.rule_prob };

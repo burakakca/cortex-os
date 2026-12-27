@@ -3,15 +3,185 @@
 
 #![forbid(unsafe_code)]
 
+use super::evidence::hash_shadow_variant_session_tag;
 use super::live::is_shadow_promotion_live;
-use super::{ShadowCandidateRow, decode_embedding_q8, list_shadow_candidates, map_shadow_row};
+use super::{
+    ShadowCandidateRow, decode_embedding_q8, decode_embedding_q8_any_dim, list_shadow_candidates,
+    map_shadow_row,
+};
 use crate::schema_v5::{SHADOW_CORROBORATION_COSINE_THRESHOLD, SHADOW_MAX_ROWS_PER_NAMESPACE};
 use crate::tensor::cosine_similarity;
 use crate::ugate::session_provenance::is_unverified_shadow_session_id;
 use crate::ugate::units::{
-    canonicalize_units_for_verbatim_eq, extract_canonical_unit_params, unit_params_conflict,
+    CanonicalUnitParam, canonicalize_units_for_verbatim_eq, extract_canonical_unit_params,
+    unit_params_conflict,
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{HashMap, HashSet};
+
+/// Sanitized corroborating non-verbatim sibling metadata computed in memory from stored `Q8_0`
+/// embeddings (`ADR-20261227-E037AA`). Omits raw session IDs in favor of a pre-hashed 12-hex
+/// `BLAKE3` session tag.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadowVariantSiblingRow {
+    pub candidate_id: String,
+    pub text: String,
+    pub cosine: f32,
+    pub session_tag: String,
+    pub dedup_hash: String,
+}
+
+/// Zero-model same-namespace corroboration summary for an active unpromoted shadow candidate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadowCorroborationSummary {
+    pub effective_hits: i64,
+    pub variant_siblings: Vec<ShadowVariantSiblingRow>,
+}
+
+struct PreparedShadowRow<'a> {
+    row: &'a ShadowCandidateRow,
+    verified: bool,
+    embedding: Option<Vec<f32>>,
+    units: Vec<CanonicalUnitParam>,
+    canon_verbatim: String,
+    verified_sessions: Vec<&'a str>,
+}
+
+fn collect_verified_row_sessions(row: &ShadowCandidateRow) -> Vec<&str> {
+    let mut out = Vec::with_capacity(2);
+    for raw in [row.first_session_id.as_str(), row.last_session_id.as_str()] {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && !is_unverified_shadow_session_id(trimmed)
+            && !out.contains(&trimmed)
+        {
+            out.push(trimmed);
+        }
+    }
+    out
+}
+
+fn prepare_unpromoted_shadow_rows(rows: &[ShadowCandidateRow]) -> Vec<PreparedShadowRow<'_>> {
+    rows.iter()
+        .map(|row| {
+            let unpromoted = row.promoted_mutation_id.is_none();
+            let verified = unpromoted
+                && !row.first_session_id.trim().is_empty()
+                && !is_unverified_shadow_session_id(&row.first_session_id);
+            let embedding = verified
+                .then(|| decode_embedding_q8_any_dim(&row.embedding_q8))
+                .flatten();
+            let units = if verified {
+                extract_canonical_unit_params(&row.text)
+            } else {
+                Vec::new()
+            };
+            let canon_verbatim = if verified {
+                canonicalize_units_for_verbatim_eq(&row.text)
+            } else {
+                String::new()
+            };
+            let verified_sessions = if verified {
+                collect_verified_row_sessions(row)
+            } else {
+                Vec::new()
+            };
+            PreparedShadowRow {
+                row,
+                verified,
+                embedding,
+                units,
+                canon_verbatim,
+                verified_sessions,
+            }
+        })
+        .collect()
+}
+
+/// Compute same-namespace zero-model `effective_hits` and ranked non-verbatim `variant_siblings`
+/// across active unpromoted `shadow_rule_candidates` using stored `embedding_q8` blobs
+/// (`ADR-20261227-E037AA`). Strictly skips cross-namespace pairs, promoted rows, unverified rows,
+/// same-session pairs, malformed/mismatched embeddings, and `unit_params_conflict` pairs.
+pub fn compute_shadow_corroboration_map(
+    unpromoted_rows: &[ShadowCandidateRow],
+) -> HashMap<String, ShadowCorroborationSummary> {
+    let prepared = prepare_unpromoted_shadow_rows(unpromoted_rows);
+    let mut out: HashMap<String, ShadowCorroborationSummary> =
+        HashMap::with_capacity(prepared.len());
+
+    for (i, target) in prepared.iter().enumerate() {
+        let mut extra_sessions: HashSet<&str> = HashSet::new();
+        let mut variant_siblings: Vec<ShadowVariantSiblingRow> = Vec::new();
+
+        if target.verified
+            && let Some(ref target_emb) = target.embedding
+        {
+            for (j, other) in prepared.iter().enumerate() {
+                if i == j
+                    || !other.verified
+                    || other.row.namespace != target.row.namespace
+                    || other.row.candidate_id == target.row.candidate_id
+                {
+                    continue;
+                }
+                let Some(ref other_emb) = other.embedding else {
+                    continue;
+                };
+                if other_emb.len() != target_emb.len() {
+                    continue;
+                }
+                let cos = cosine_similarity(target_emb, other_emb);
+                if !cos.is_finite() || cos < SHADOW_CORROBORATION_COSINE_THRESHOLD {
+                    continue;
+                }
+                if unit_params_conflict(&target.units, &other.units) {
+                    continue;
+                }
+                // Identify distinct verified sessions on `other` absent from `target`'s stored slots.
+                // Prefer `other.first_session_id` (immutable for verified rows) for deterministic
+                // `SHADOW-VARIANT` session tagging, falling back to `last_session_id` on overlap.
+                let mut distinct_tag_session: Option<&str> = None;
+                for &sess in &other.verified_sessions {
+                    if !target.verified_sessions.contains(&sess) {
+                        extra_sessions.insert(sess);
+                        distinct_tag_session.get_or_insert(sess);
+                    }
+                }
+                let Some(tag_sess) = distinct_tag_session else {
+                    continue;
+                };
+                if other.canon_verbatim != target.canon_verbatim {
+                    variant_siblings.push(ShadowVariantSiblingRow {
+                        candidate_id: other.row.candidate_id.clone(),
+                        text: other.row.text.clone(),
+                        cosine: cos,
+                        session_tag: hash_shadow_variant_session_tag(tag_sess),
+                        dedup_hash: other.row.dedup_hash.clone(),
+                    });
+                }
+            }
+        }
+
+        variant_siblings.sort_by(|a, b| {
+            b.cosine
+                .total_cmp(&a.cosine)
+                .then_with(|| a.candidate_id.cmp(&b.candidate_id))
+        });
+        let effective_hits = target
+            .row
+            .hit_count
+            .saturating_add(extra_sessions.len() as i64);
+        out.insert(
+            target.row.candidate_id.clone(),
+            ShadowCorroborationSummary {
+                effective_hits,
+                variant_siblings,
+            },
+        );
+    }
+
+    out
+}
 
 pub(super) struct MatchedShadowCandidate {
     pub(super) row: ShadowCandidateRow,

@@ -11,9 +11,11 @@ mod ingest_stage;
 pub mod prefilter;
 pub(crate) mod prefilter_spans;
 pub(crate) mod prefilter_structural;
+mod prefilter_telemetry;
 pub mod route;
 pub mod session_provenance;
 pub mod units;
+mod verbatim_match;
 
 #[cfg(test)]
 mod tests;

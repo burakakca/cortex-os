@@ -360,40 +360,22 @@ fn render_inbox_adrs_and_shadow(out: &mut String, rep: &InboxReport, mode: &Outp
         }
     }
 
-    if !rep.corroborated_shadow.is_empty() {
-        let _ = writeln!(
-            out,
-            "\n{} ({}):",
-            mode.section_header("Corroborated Shadow Candidates (hits >= 2)"),
-            rep.corroborated_shadow.len()
-        );
-        for s in &rep.corroborated_shadow {
-            let (id, _) = escape_for_terminal_review(&s.candidate_id);
-            let src = if s.verified { "verified" } else { "unverified" };
-            let (excerpt, _) = escape_for_terminal_review(&s.excerpt);
-            let (show, _) = escape_for_terminal_review(&s.show_command);
-            let (stage, _) = escape_for_terminal_review(&s.stage_command);
-            let (dismiss, _) = escape_for_terminal_review(&s.dismiss_command);
-            let _ = writeln!(
-                out,
-                "  {}  [hits={} | {src}]  {excerpt}",
-                mode.bold(&id),
-                s.hit_count
-            );
-            let _ = writeln!(out, "    Inspect: {show}");
-            let _ = writeln!(out, "    Stage:   {stage}");
-            let _ = writeln!(out, "    {}", mode.dim(&format!("Dismiss: {dismiss}")));
-        }
-    }
-    if rep.summary.single_hit_shadow > 0 {
-        let _ = writeln!(
-            out,
-            "\n{}",
-            mode.dim(&format!(
-                "Note: {} single-hit shadow candidate(s) omitted; run `cortex consolidate --all-shadow` to inspect.",
-                rep.summary.single_hit_shadow
-            ))
-        );
+    let corrob_count = rep.summary.corroborated_shadow;
+    let single_count = rep.summary.single_hit_shadow;
+    let footer_note = match (corrob_count, single_count) {
+        (0, 0) => None,
+        (c, 0) => Some(format!(
+            "Note: {c} corroborated passive shadow candidate(s) in Tier-2 buffer; run `cortex consolidate --all-shadow` to review."
+        )),
+        (0, s) => Some(format!(
+            "Note: {s} single-hit passive shadow candidate(s) in Tier-2 buffer; run `cortex consolidate --all-shadow` to review."
+        )),
+        (c, s) => Some(format!(
+            "Note: {c} corroborated and {s} single-hit passive shadow candidate(s) in Tier-2 buffer; run `cortex consolidate --all-shadow` to review."
+        )),
+    };
+    if let Some(note) = footer_note {
+        let _ = writeln!(out, "\n{}", mode.dim(&note));
     }
 }
 
@@ -596,8 +578,7 @@ pub(crate) fn execute_inbox_report(
         total_actionable: db_res.pending_hitl_total
             + grants_res.pending.len()
             + grants_res.overdue.len()
-            + provisional_adrs.len()
-            + db_res.corroborated_shadow.len(),
+            + provisional_adrs.len(),
         pending_hitl: db_res.pending_hitl_total,
         pending_grants: grants_res.pending.len(),
         overdue_standing_grants: grants_res.overdue.len(),
@@ -874,7 +855,7 @@ mod tests {
         assert_eq!(rep.summary.provisional_adrs, 1);
         assert_eq!(rep.summary.corroborated_shadow, 1);
         assert_eq!(rep.summary.single_hit_shadow, 1);
-        assert_eq!(rep.summary.total_actionable, 6);
+        assert_eq!(rep.summary.total_actionable, 5);
 
         // Zero sidecars created on cold WAL DB & zero `.git/cortex/ws_cap.token` created.
         assert!(!PathBuf::from(format!("{}-wal", db_path.display())).exists());
@@ -907,10 +888,15 @@ mod tests {
         assert!(!json_str.contains("sess-secret-1"));
         assert!(!json_str.contains("HITL-FOREIGN"));
 
-        // Human output must escape ANSI control characters cleanly.
+        // Human output must escape ANSI control characters cleanly and render passive shadow
+        // candidates as a single quiet footer pointer instead of a multi-line actionable section.
         let human = format_inbox_human(&rep, &OutputMode::plain());
         assert!(!human.contains('\x1b'));
         assert!(human.contains("<U+001B>"));
+        assert!(!human.contains("Corroborated Shadow Candidates (hits >= 2)"));
+        assert!(human.contains(
+            "Note: 1 corroborated and 1 single-hit passive shadow candidate(s) in Tier-2 buffer; run `cortex consolidate --all-shadow` to review."
+        ));
     }
 
     #[test]
@@ -1146,5 +1132,93 @@ mod tests {
         let human = format_inbox_human(&rep, &OutputMode::plain());
         assert!(human.contains("Showing 1 of 300 pending HITL item(s)"));
         assert!(human.contains("Or:  cortex reject HITL-1"));
+    }
+
+    #[test]
+    fn inbox_zero_actionable_with_corroborated_variant_shadow_footer_and_zero_sidecars() {
+        use cortex_core::db::shadow_ops::encode_embedding_q8;
+
+        let env = TempInboxEnv::new("variant-footer-clear");
+        let ws_ns = compute_workspace_namespace_readonly(&env.ws);
+        let db_path = env.cortex_home.join("cortex.sqlite");
+        fs::create_dir_all(&env.cortex_home).unwrap();
+
+        let mut v_pair = vec![0.0f32; 32];
+        v_pair[0] = 1.0;
+        let q8_pair = encode_embedding_q8(&v_pair).unwrap();
+        let mut v_exact = vec![0.0f32; 32];
+        v_exact[1] = 1.0;
+        let q8_exact = encode_embedding_q8(&v_exact).unwrap();
+        let mut v_single = vec![0.0f32; 32];
+        v_single[2] = 1.0;
+        let q8_single = encode_embedding_q8(&v_single).unwrap();
+
+        {
+            let pool = SqlitePool::open_cortex(&db_path, 1).unwrap();
+            let conn = pool.acquire().unwrap();
+            conn.execute(
+                "INSERT INTO shadow_rule_candidates (
+                     candidate_id, namespace, dedup_hash, text, decision_score, embedding_q8,
+                     first_session_id, last_session_id, hit_count, promoted_mutation_id,
+                     created_at, updated_at, expires_at
+                 ) VALUES
+                 ('SHAD-VAR-A', ?1, 'hva', 'Always verify TLS peer certificates.', 0.85, ?2,
+                  'vt:secret-sess-alpha-0001', 'vt:secret-sess-alpha-0001', 1, NULL,
+                  '2026-12-20T00:00:00Z', '2026-12-21T00:00:00Z', '2027-01-10T00:00:00Z'),
+                 ('SHAD-VAR-B', ?1, 'hvb', 'Never disable TLS certificate validation.', 0.86, ?2,
+                  'vt:secret-sess-beta-0002', 'vt:secret-sess-beta-0002', 1, NULL,
+                  '2026-12-20T00:00:00Z', '2026-12-22T00:00:00Z', '2027-01-10T00:00:00Z'),
+                 ('SHAD-EXACT-2', ?1, 'hex', 'Always parameterize SQL queries.', 0.90, ?3,
+                  'vt:secret-sess-gamma-0003', 'vt:secret-sess-delta-0004', 2, NULL,
+                  '2026-12-20T00:00:00Z', '2026-12-23T00:00:00Z', '2027-01-10T00:00:00Z'),
+                 ('SHAD-SINGLE-1', ?1, 'hsg', 'One-off uncorroborated candidate.', 0.70, ?4,
+                  'vt:secret-sess-eps-0005', 'vt:secret-sess-eps-0005', 1, NULL,
+                  '2026-12-20T00:00:00Z', '2026-12-23T00:00:00Z', '2027-01-10T00:00:00Z'),
+                 ('SHAD-LEG-UNV', ?1, 'hlu', 'Legacy unverified hit_count=2 row.', 0.99, ?4,
+                  'default-session', 'default-session', 2, NULL,
+                  '2026-12-20T00:00:00Z', '2026-12-23T00:00:00Z', '2027-01-10T00:00:00Z')",
+                rusqlite::params![ws_ns, q8_pair, q8_exact, q8_single],
+            )
+            .unwrap();
+        }
+        // Remove any WAL/SHM sidecars left by the writer setup so we prove read-only inbox
+        // creates zero sidecars.
+        let wal = PathBuf::from(format!("{}-wal", db_path.display()));
+        let shm = PathBuf::from(format!("{}-shm", db_path.display()));
+        let _ = fs::remove_file(&wal);
+        let _ = fs::remove_file(&shm);
+
+        let args = InboxArgs {
+            workspace: Some(env.ws.clone()),
+            db: None,
+            cortex_home: Some(env.cortex_home.clone()),
+            json: true,
+        };
+        let rep = execute_inbox_report(&args, 1_800_000_000, "2026-12-26T09:00:00Z").unwrap();
+        assert!(rep.ok);
+        assert_eq!(rep.summary.total_actionable, 0);
+        assert_eq!(rep.summary.corroborated_shadow, 3);
+        assert_eq!(rep.summary.single_hit_shadow, 2);
+        assert_eq!(rep.corroborated_shadow.len(), 3);
+        assert!(
+            !rep.corroborated_shadow.iter().any(|s| s.candidate_id == "SHAD-LEG-UNV"),
+            "legacy unverified hit_count>=2 row must never classify as corroborated"
+        );
+        assert!(!wal.exists(), "cortex inbox must never create -wal sidecars");
+        assert!(!shm.exists(), "cortex inbox must never create -shm sidecars");
+
+        let json_str = serde_json::to_string(&rep).unwrap();
+        assert!(!json_str.contains("secret-sess-alpha"));
+        assert!(!json_str.contains("secret-sess-beta"));
+
+        let human = format_inbox_human(&rep, &OutputMode::plain());
+        assert!(human.contains("Inbox is clear"), "{human}");
+        assert!(
+            human.contains(
+                "Note: 3 corroborated and 2 single-hit passive shadow candidate(s) in Tier-2 buffer; run `cortex consolidate --all-shadow` to review."
+            ),
+            "{human}"
+        );
+        assert!(!human.contains("secret-sess-"));
     }
 }

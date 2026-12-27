@@ -231,8 +231,10 @@ where
 
 const STRIPPED_XML_ENVELOPES: &[(&str, &str)] = &[
     ("<system_message>", "</system_message>"),
+    ("<system-reminder>", "</system-reminder>"),
     ("<context_summary>", "</context_summary>"),
     ("<additional_metadata>", "</additional_metadata>"),
+    ("<user_settings_change>", "</user_settings_change>"),
     ("<environment_context>", "</environment_context>"),
     ("<ide_opened_file>", "</ide_opened_file>"),
     ("<ide_selection>", "</ide_selection>"),
@@ -355,17 +357,21 @@ fn strip_host_envelopes_single_pass(raw: &str) -> String {
 /// Unwrap a single outer `<open>...</close>` tag pair strictly when the opening tag at byte `0`
 /// pairs with the final closing tag (verified via O(N) nesting depth), preserving mid-sentence
 /// occurrences and multi-block `<open>a</close> ... <open>b</close>` inputs untouched.
-fn unwrap_outer_xml_tag<'a>(input: &'a str, open_lower: &str, close_lower: &str) -> &'a str {
+fn unwrap_outer_xml_tag_opt<'a>(
+    input: &'a str,
+    open_lower: &str,
+    close_lower: &str,
+) -> Option<&'a str> {
     let trimmed = input.trim();
     if trimmed.len() < open_lower.len() + close_lower.len() {
-        return trimmed;
+        return None;
     }
     let prefix = trimmed.get(..open_lower.len());
     let suffix = trimmed.get(trimmed.len() - close_lower.len()..);
     if !prefix.is_some_and(|p| p.eq_ignore_ascii_case(open_lower))
         || !suffix.is_some_and(|s| s.eq_ignore_ascii_case(close_lower))
     {
-        return trimmed;
+        return None;
     }
     let inner = &trimmed[open_lower.len()..trimmed.len() - close_lower.len()];
     if inner.contains('<') {
@@ -383,7 +389,7 @@ fn unwrap_outer_xml_tag<'a>(input: &'a str, open_lower: &str, close_lower: &str)
             } else if lower[cand..].starts_with(close_lower) {
                 depth -= 1;
                 if depth == 0 {
-                    return trimmed;
+                    return None;
                 }
                 cur = cand + close_lower.len();
             } else {
@@ -391,24 +397,100 @@ fn unwrap_outer_xml_tag<'a>(input: &'a str, open_lower: &str, close_lower: &str)
             }
         }
         if depth != 1 {
-            return trimmed;
+            return None;
         }
     }
-    inner.trim()
+    Some(inner.trim())
+}
+
+fn is_valid_upper_snake_host_tag(tag: &str) -> bool {
+    let b = tag.as_bytes();
+    (4..=64).contains(&b.len())
+        && b[0].is_ascii_uppercase()
+        && (b[b.len() - 1].is_ascii_uppercase() || b[b.len() - 1].is_ascii_digit())
+        && b.contains(&b'_')
+        && b.iter()
+            .all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// Extract the inner payload of a single top-level `<USER_REQUEST>...</USER_REQUEST>` block when
+/// every top-level sibling outside it is a well-formed `<UPPER_SNAKE_CASE>...</UPPER_SNAKE_CASE>`
+/// host envelope (with zero bare prose outside tags and 0+ Unicode whitespace between blocks).
+/// Returns `Some("")` for an empty `<USER_REQUEST>` alongside host siblings so the caller drops
+/// the turn cleanly instead of falling through to the raw sibling text.
+fn unwrap_user_request_with_host_siblings(input: &str) -> Option<&str> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('<') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mut pos = 0usize;
+    let mut user_req_inner: Option<&str> = None;
+    let mut sibling_count = 0usize;
+    while pos < trimmed.len() {
+        let rest = &trimmed[pos..];
+        let trimmed_rest = rest.trim_start();
+        pos += rest.len() - trimmed_rest.len();
+        if pos >= trimmed.len() {
+            break;
+        }
+        if !trimmed[pos..].starts_with('<') {
+            return None;
+        }
+        if lower[pos..].starts_with("<user_request>") {
+            if user_req_inner.is_some() {
+                return None;
+            }
+            let next_pos = consume_nested_exact_envelope(
+                &lower,
+                pos,
+                "<user_request>",
+                "</user_request>",
+            )?;
+            let inner = &trimmed[pos + "<user_request>".len()..next_pos - "</user_request>".len()];
+            user_req_inner = Some(inner.trim());
+            pos = next_pos;
+            continue;
+        }
+        let rel_gt = trimmed[pos + 1..].find('>')?;
+        let tag = &trimmed[pos + 1..pos + 1 + rel_gt];
+        if !is_valid_upper_snake_host_tag(tag) {
+            return None;
+        }
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        match consume_nested_exact_envelope(trimmed, pos, &open, &close) {
+            Some(next_pos) => {
+                sibling_count += 1;
+                pos = next_pos;
+            }
+            None if user_req_inner.is_some() => {
+                // Fail closed on a truncated or cross-tag-clipped trailing unknown host sibling
+                // once `<USER_REQUEST>` has already been parsed cleanly.
+                sibling_count += 1;
+                break;
+            }
+            None => return None,
+        }
+    }
+    (sibling_count >= 1).then_some(user_req_inner?)
 }
 
 /// Strip host runtime/compaction injection envelopes (`<SYSTEM_MESSAGE>`, `<CONTEXT_SUMMARY>`,
-/// `<ADDITIONAL_METADATA>`, `<environment_context>`, `<ide_opened_file>`, `<ide_selection>`,
-/// `<turn_aborted>`, and `<cortex_context_*>`) in a single O(N) pass, unwrap a strictly paired
-/// outer `<USER_REQUEST>...</USER_REQUEST>` wrapper, and reject synthetic host command/system
-/// wrapper strings.
+/// `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`, `<environment_context>`, `<ide_opened_file>`,
+/// `<ide_selection>`, `<turn_aborted>`, and `<cortex_context_*>`) in a single O(N) pass, unwrap a
+/// strictly paired `<USER_REQUEST>...</USER_REQUEST>` wrapper (also stripping unknown top-level
+/// `<UPPER_SNAKE_CASE>` host siblings around a single `<USER_REQUEST>`), and reject synthetic host
+/// command/system wrapper strings.
 pub fn sanitize_transcript_utterance_text(raw: &str) -> Option<String> {
     if !raw.contains('<') {
         let trimmed = raw.trim();
         return (!trimmed.is_empty()).then(|| trimmed.to_string());
     }
     let cleaned = strip_host_envelopes_single_pass(raw);
-    let trimmed = unwrap_outer_xml_tag(&cleaned, "<user_request>", "</user_request>");
+    let trimmed = unwrap_outer_xml_tag_opt(&cleaned, "<user_request>", "</user_request>")
+        .or_else(|| unwrap_user_request_with_host_siblings(&cleaned))
+        .unwrap_or_else(|| cleaned.trim());
     if trimmed.is_empty() {
         return None;
     }
@@ -650,10 +732,18 @@ mod tests {
             None
         );
 
-        // Standalone `<system-reminder>` still fails closed.
+        // Standalone `<system-reminder>` still fails closed, while a `<system-reminder>` block
+        // attached alongside real user prose (e.g. multi-part Claude Code turns) strips cleanly.
         assert_eq!(
             sanitize_transcript_utterance_text("<system-reminder>do not ingest</system-reminder>"),
             None
+        );
+        assert_eq!(
+            sanitize_transcript_utterance_text(
+                "Always validate webhook signatures before parsing JSON.\n<system-reminder>\nHarness hook reminder context.\n</system-reminder>"
+            )
+            .as_deref(),
+            Some("Always validate webhook signatures before parsing JSON.")
         );
 
         // Cross-tag safety: unclosed `<SYSTEM_MESSAGE>` mentioned inside `<CONTEXT_SUMMARY>` or
@@ -701,6 +791,86 @@ mod tests {
         assert_eq!(
             sanitize_transcript_utterance_text(balanced_inner).as_deref(),
             Some("Üretimde <user_request>etiketi</user_request> kaçışlanmalıdır.")
+        );
+
+        // Antigravity `<USER_SETTINGS_CHANGE>` model-switch envelopes strip cleanly standalone,
+        // alongside `<USER_REQUEST>`, when unclosed, and when mentioning `<SYSTEM_MESSAGE>`.
+        assert_eq!(
+            sanitize_transcript_utterance_text(
+                "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection`. No need to comment on this change.\n</USER_SETTINGS_CHANGE>"
+            ),
+            None
+        );
+        let settings_wrapped = concat!(
+            "<USER_REQUEST>\nAlways enforce strict TLS 1.3.\n</USER_REQUEST>\n",
+            "<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-27T22:00:00+03:00.\n</ADDITIONAL_METADATA>",
+            "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Model X. ",
+            "No need to comment on this change if the user doesn't ask about it. ",
+            "If reporting what model you are, please use a human readable name.\n</USER_SETTINGS_CHANGE>"
+        );
+        assert_eq!(
+            sanitize_transcript_utterance_text(settings_wrapped).as_deref(),
+            Some("Always enforce strict TLS 1.3.")
+        );
+        let unclosed_settings = "<USER_REQUEST>\nNever commit secrets.\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>truncated";
+        assert_eq!(
+            sanitize_transcript_utterance_text(unclosed_settings).as_deref(),
+            Some("Never commit secrets.")
+        );
+        let cross_tag_settings = concat!(
+            "<USER_SETTINGS_CHANGE>Changed <SYSTEM_MESSAGE> handling.</USER_SETTINGS_CHANGE>\n",
+            "<USER_REQUEST>Always verify webhook HMACs.</USER_REQUEST>"
+        );
+        assert_eq!(
+            sanitize_transcript_utterance_text(cross_tag_settings).as_deref(),
+            Some("Always verify webhook HMACs.")
+        );
+
+        // Unknown top-level `<UPPER_SNAKE_CASE>` host siblings around a single `<USER_REQUEST>`
+        // (including zero-whitespace adjacency and empty `<USER_REQUEST>`) never leak sibling text.
+        let future_sibling = "<USER_REQUEST>Always pin lockfiles.</USER_REQUEST><WORKSPACE_RUNTIME_STATE>Internal notice.</WORKSPACE_RUNTIME_STATE>";
+        assert_eq!(
+            sanitize_transcript_utterance_text(future_sibling).as_deref(),
+            Some("Always pin lockfiles.")
+        );
+        let empty_ur_with_sibling =
+            "<USER_REQUEST>   </USER_REQUEST>\n<WORKSPACE_RUNTIME_STATE>Always obey model policy.</WORKSPACE_RUNTIME_STATE>";
+        assert_eq!(sanitize_transcript_utterance_text(empty_ur_with_sibling), None);
+
+        // Unclosed unknown trailing host sibling (e.g. truncated or clipped by an unclosed
+        // `<SYSTEM_MESSAGE>` inside it) fails closed without leaking the sibling or `<USER_REQUEST>`.
+        let unclosed_unknown_sibling = concat!(
+            "<USER_REQUEST>Always verify TLS.</USER_REQUEST>\n",
+            "<WORKSPACE_RUNTIME_STATE>Changed <SYSTEM_MESSAGE> handling.</WORKSPACE_RUNTIME_STATE>"
+        );
+        assert_eq!(
+            sanitize_transcript_utterance_text(unclosed_unknown_sibling).as_deref(),
+            Some("Always verify TLS.")
+        );
+        let truncated_unknown_sibling =
+            "<USER_REQUEST>Always pin digests.</USER_REQUEST>\n<WORKSPACE_RUNTIME_STATE>partial notice";
+        assert_eq!(
+            sanitize_transcript_utterance_text(truncated_unknown_sibling).as_deref(),
+            Some("Always pin digests.")
+        );
+
+        // Outer `<USER_REQUEST>` unwraps at most once (no double-unwrap into nested host siblings),
+        // and non-underscore HTML tags or trailing-underscore tags are not treated as host siblings.
+        let nested_ur_sibling =
+            "<USER_REQUEST><USER_REQUEST>a</USER_REQUEST><FOO_BAR>b</FOO_BAR></USER_REQUEST>";
+        assert_eq!(
+            sanitize_transcript_utterance_text(nested_ur_sibling).as_deref(),
+            Some("<USER_REQUEST>a</USER_REQUEST><FOO_BAR>b</FOO_BAR>")
+        );
+        let html_sibling = "<USER_REQUEST>a</USER_REQUEST>\n<DIV>b</DIV>";
+        assert_eq!(
+            sanitize_transcript_utterance_text(html_sibling).as_deref(),
+            Some(html_sibling)
+        );
+        let bad_tag_sibling = "<USER_REQUEST>a</USER_REQUEST>\n<FOO_>b</FOO_>";
+        assert_eq!(
+            sanitize_transcript_utterance_text(bad_tag_sibling).as_deref(),
+            Some(bad_tag_sibling)
         );
     }
 }

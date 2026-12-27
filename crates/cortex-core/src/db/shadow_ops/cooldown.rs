@@ -443,16 +443,26 @@ pub fn scan_semantic_rejected_matches_out_of_lock(
             .collect();
         rej_unit_set.extend(extract_canonical_unit_params(&rej.body));
         let rej_units: Vec<_> = rej_unit_set.into_iter().collect();
-        if candidate_units
+        // Evaluate unit compatibility per candidate index so a unit conflict on one variant
+        // sibling never suppresses a unit-compatible match on the primary or another sibling.
+        let compat_indices: Vec<usize> = candidate_embeddings
             .iter()
-            .any(|cu| unit_params_conflict(&rej_units, cu))
-        {
+            .enumerate()
+            .filter(|(k, _)| {
+                candidate_units
+                    .get(*k)
+                    .is_none_or(|cu| !unit_params_conflict(&rej_units, cu))
+            })
+            .map(|(k, _)| k)
+            .collect();
+        if compat_indices.is_empty() {
             continue;
         }
         guard.check_or_yield()?;
         let rej_vec = cache.get_or_embed_query(embedder, &rej.body)?;
         let mut best_cos = f32::NEG_INFINITY;
-        for cand_emb in candidate_embeddings {
+        for k in compat_indices {
+            let cand_emb = candidate_embeddings[k];
             if cand_emb.len() != rej_vec.len() {
                 continue;
             }
