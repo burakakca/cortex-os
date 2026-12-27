@@ -337,6 +337,7 @@ fn probe_revocation_kind_differentiation() -> Result<(), String> {
         scip_impact_blind_spots: Vec::new(),
         risk_lens_blind_spots: Vec::new(),
         drift_blind_spots: Vec::new(),
+        rejected_option_blind_spots: Vec::new(),
         draft_audit_blind_spots: Vec::new(),
         scip_timed_out: false,
         scip_timeout_cause: None,

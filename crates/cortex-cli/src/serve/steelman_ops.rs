@@ -249,13 +249,14 @@ fn draft_err_to_backend_string(err: DraftAdrError) -> String {
 }
 
 /// Priority-ordered cap on total blind spots surfaced in [`SteelmanResponse::blind_spots`].
-/// Core rubric, draft-audit, risk-lens, and drift findings always precede SCIP-impact and
-/// cartridge pack blind spots so high-severity warnings are never truncated by pack checklists.
+/// Core rubric, draft-audit, risk-lens, drift, and rejected-option findings precede SCIP-impact
+/// and cartridge pack blind spots so high-severity warnings are never truncated by pack checklists.
 const MAX_STEELMAN_BLIND_SPOTS: usize = 10;
 
 /// Unified DTO mapper shared across daemon `exec_steelman` and stateless offline Steelman
-/// responses, chaining rubric, draft-audit, risk-lens, drift, SCIP-impact, and relevance-gated
-/// pack blind spots in priority order alongside `revocation_kind`-tagged `prior_failures`.
+/// responses, chaining rubric, draft-audit, risk-lens, drift, rejected-option, SCIP-impact,
+/// and relevance-gated pack blind spots in priority order alongside `revocation_kind`-tagged
+/// `prior_failures`.
 pub(crate) fn map_steelman_challenge_to_response(
     out: SteelmanChallengeResponse,
     suggested_adr_uid: Option<String>,
@@ -273,6 +274,7 @@ pub(crate) fn map_steelman_challenge_to_response(
         .chain(out.draft_audit_blind_spots.iter().cloned())
         .chain(out.risk_lens_blind_spots.iter().cloned())
         .chain(out.drift_blind_spots.iter().cloned())
+        .chain(out.rejected_option_blind_spots.iter().cloned())
         .chain(out.scip_impact_blind_spots.iter().cloned())
         .chain(out.pack_blind_spots.iter().cloned())
         .take(MAX_STEELMAN_BLIND_SPOTS)
@@ -833,6 +835,10 @@ mod tests {
                 "DRIFT 1".to_string(),
                 "DRIFT 2".to_string(),
             ],
+            rejected_option_blind_spots: vec![
+                "REJECTED 1".to_string(),
+                "REJECTED 2".to_string(),
+            ],
             draft_audit_blind_spots: vec![
                 "AUDIT 1".to_string(),
                 "AUDIT 2".to_string(),
@@ -850,6 +856,47 @@ mod tests {
         assert_eq!(resp.blind_spots[6], "RISK 2");
         assert_eq!(resp.blind_spots[7], "DRIFT 1");
         assert_eq!(resp.blind_spots[8], "DRIFT 2");
-        assert_eq!(resp.blind_spots[9], "SCIP 1");
+        assert_eq!(resp.blind_spots[9], "REJECTED 1");
+    }
+
+    #[test]
+    fn map_steelman_challenge_slots_rejected_options_before_scip_and_packs() {
+        use cortex_core::exocortex::{BlindSpotDimension, SteelmanChallengeResponse};
+        use cortex_core::Reversibility;
+
+        let dim = |slot: u8| BlindSpotDimension {
+            slot,
+            category: "Core".to_string(),
+            challenge_question: format!("Rubric Q{slot}"),
+            anchored_evidence: format!("Anchor {slot}"),
+        };
+        let out = SteelmanChallengeResponse {
+            decision_summary: "Propose external policy DSL".to_string(),
+            reversibility: Reversibility::OneWayDoor,
+            counter_thesis: "Consider prior rejections.".to_string(),
+            blind_spot_rubric: [dim(1), dim(2), dim(3)],
+            guardian_alerts: Vec::new(),
+            cited_axioms: Vec::new(),
+            revoked_decisions: Vec::new(),
+            requires_explicit_rationale: true,
+            active_pack_ids: vec!["pack-a".to_string()],
+            dropped_pack_ids: Vec::new(),
+            pack_blind_spots: vec!["PACK 1".to_string()],
+            scip_impact_blind_spots: vec!["SCIP 1".to_string()],
+            risk_lens_blind_spots: Vec::new(),
+            drift_blind_spots: vec!["DRIFT 1".to_string()],
+            rejected_option_blind_spots: vec!["REJECTED 1".to_string(), "REJECTED 2".to_string()],
+            draft_audit_blind_spots: Vec::new(),
+            scip_timed_out: false,
+            scip_timeout_cause: None,
+        };
+
+        let resp = map_steelman_challenge_to_response(out, None, None);
+        assert_eq!(resp.blind_spots.len(), 8);
+        assert_eq!(resp.blind_spots[3], "DRIFT 1");
+        assert_eq!(resp.blind_spots[4], "REJECTED 1");
+        assert_eq!(resp.blind_spots[5], "REJECTED 2");
+        assert_eq!(resp.blind_spots[6], "SCIP 1");
+        assert_eq!(resp.blind_spots[7], "PACK 1");
     }
 }

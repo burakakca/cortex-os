@@ -28,7 +28,8 @@ use crate::path_globs::extract_path_globs_from_text;
 use crate::path_policy_glob::RepoPathPolicy;
 use crate::rcu::ActiveSnapshot;
 use crate::retrieval::{RecallNodeHit, normalize_retrieval_egress};
-use crate::schema::{EpistemicStatus, Reversibility, Sensitivity};
+use crate::schema::{EdgeRelation, EpistemicStatus, NodeType, Reversibility, Sensitivity};
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -42,6 +43,7 @@ pub const MAX_DRAFT_AUDIT_BLIND_SPOTS: usize = 4;
 pub const MAX_DRAFT_AUDIT_BULLET_CHARS: usize = 160;
 const MAX_DRAFT_LINK_TARGETS: usize = 4;
 const MAX_DRAFT_LINT_WARNINGS: usize = 4;
+const MAX_DRAFT_DEPENDS_ON_BFS_NODES: usize = 64;
 
 const UNIFORM_NON_LOCAL_UNAVAILABLE_MSG: &str =
     "POLICY_EGRESS_DENIED: draft_adr_path is unavailable or not explicitly marked sensitivity: shareable or public under non-local egress";
@@ -106,6 +108,7 @@ pub struct ValidatedDraftAdr {
     pub exclude_path_globs: Vec<String>,
     pub amends: Vec<String>,
     pub supersedes: Vec<String>,
+    pub depends_on: Vec<String>,
     pub assumptions: Vec<String>,
     pub revisit_if: Vec<String>,
     pub distilled_decision_text: String,
@@ -146,7 +149,7 @@ pub fn sanitize_single_line_label(raw: &str, max_chars: usize) -> String {
     let mut prev_space = true;
     for (idx, ch) in raw.char_indices() {
         if ch.is_control()
-            || ch == '\u{FEFF}'
+            || matches!(ch, '\u{00AD}' | '\u{FEFF}')
             || is_forbidden_bidi_or_zw_char(idx, ch)
             || matches!(
                 ch as u32,
@@ -629,6 +632,7 @@ pub fn load_and_validate_draft_adr(
     };
     let amends = sanitize_list(fm.amends, MAX_DRAFT_LINK_TARGETS, 64);
     let supersedes = sanitize_list(fm.supersedes, MAX_DRAFT_LINK_TARGETS, 64);
+    let depends_on = sanitize_list(fm.depends_on, MAX_DRAFT_LINK_TARGETS, 64);
     let assumptions = sanitize_list(fm.assumptions, 2, 120);
     let revisit_if = sanitize_list(fm.revisit_if, 2, 120);
     let distilled_decision_text =
@@ -644,6 +648,7 @@ pub fn load_and_validate_draft_adr(
         exclude_path_globs: fm.exclude_path_globs,
         amends,
         supersedes,
+        depends_on,
         assumptions,
         revisit_if,
         distilled_decision_text,
@@ -670,9 +675,130 @@ fn find_live_node_ci(
     node.sensitivity.is_allowed_for_egress(egress).then_some(node)
 }
 
-/// Evaluate Stage 5 draft audit blind spots (declared `amends`/`supersedes` target resolution,
-/// bounded deterministic `unit_params_conflict` checks against matched active ADRs excluding
-/// declared `amends`/`supersedes` targets, and static lint warnings).
+/// Bounded `H12`-filtered BFS over live outbound `EdgeRelation::DependsOn` edges in `snap`
+/// detecting whether adding `draft_uid -> start_uid` would close a cycle for a restamp draft.
+fn depends_on_reaches_draft_h12(
+    snap: &ActiveSnapshot,
+    namespace: &str,
+    start_uid: &str,
+    draft_uid: &str,
+    egress: &str,
+) -> bool {
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    visited.insert(start_uid.to_ascii_uppercase());
+    queue.push_back(start_uid.to_string());
+
+    while let Some(curr) = queue.pop_front() {
+        let Some(edges) = snap.adj_out.get(&curr) else {
+            continue;
+        };
+        for edge in edges {
+            if edge.namespace != namespace || edge.relation != EdgeRelation::DependsOn {
+                continue;
+            }
+            if edge.dst_uid.eq_ignore_ascii_case(draft_uid) {
+                return true;
+            }
+            let Some(next) = snap.get_live_node_in_namespace(namespace, &edge.dst_uid) else {
+                continue;
+            };
+            if !next.is_live_recallable() || !next.sensitivity.is_allowed_for_egress(egress) {
+                continue;
+            }
+            let key = next.uid.to_ascii_uppercase();
+            if visited.len() < MAX_DRAFT_DEPENDS_ON_BFS_NODES && visited.insert(key) {
+                queue.push_back(next.uid);
+            }
+        }
+    }
+    false
+}
+
+/// Resolve Stage-5 declared `amends:`, `supersedes:`, and `depends_on:` targets against `snap`,
+/// emitting concrete link defects ahead of resolved target reminders (`ADR-20261227-EB62D3`).
+fn resolve_draft_link_targets(
+    draft: &ValidatedDraftAdr,
+    snap: &ActiveSnapshot,
+    namespace: &str,
+    egress: &str,
+    push_capped: &mut impl FnMut(String),
+) {
+    let mut defects: Vec<String> = Vec::new();
+    let mut resolved: Vec<String> = Vec::new();
+    let draft_live_in_snap = find_live_node_ci(snap, namespace, &draft.uid, egress).is_some();
+
+    for (rel_label, list) in [("amends", &draft.amends), ("supersedes", &draft.supersedes)] {
+        for target_uid in list.iter().take(MAX_DRAFT_LINK_TARGETS) {
+            match find_live_node_ci(snap, namespace, target_uid, egress) {
+                Some(node) => {
+                    let safe_title = sanitize_single_line_label(&node.title, 72);
+                    resolved.push(format!(
+                        "[Draft Audit: Target] `{}` declares `{rel_label}: {}` ({safe_title}) — verify compatibility of unchanged clauses.",
+                        draft.uid, node.uid
+                    ));
+                }
+                None => {
+                    defects.push(format!(
+                        "[Draft Audit: Target] `{}` declares `{rel_label}: {target_uid}` which is not found in active recallable scope.",
+                        draft.uid
+                    ));
+                }
+            }
+        }
+    }
+
+    for target_uid in draft.depends_on.iter().take(MAX_DRAFT_LINK_TARGETS) {
+        match find_live_node_ci(snap, namespace, target_uid, egress) {
+            None => {
+                defects.push(format!(
+                    "[Draft Audit: Target] `{}` declares `depends_on: {target_uid}` which is not found in active recallable scope.",
+                    draft.uid
+                ));
+            }
+            Some(node) if !matches!(node.node_type, NodeType::Decision | NodeType::Axiom) => {
+                defects.push(format!(
+                    "[Draft Audit: Target] `{}` declares `depends_on: {}` which is not an active Decision or Axiom target.",
+                    draft.uid, node.uid
+                ));
+            }
+            Some(node)
+                if crate::exocortex_rejected_options::has_visible_active_superseder(
+                    snap, namespace, &node.uid, egress,
+                ) =>
+            {
+                defects.push(format!(
+                    "[Draft Audit: Target] `{}` declares `depends_on: {}` which is superseded in active scope — depend on its replacement.",
+                    draft.uid, node.uid
+                ));
+            }
+            Some(node)
+                if draft_live_in_snap
+                    && depends_on_reaches_draft_h12(snap, namespace, &node.uid, &draft.uid, egress) =>
+            {
+                defects.push(format!(
+                    "[Draft Audit: Target] `{}` declares `depends_on: {}` which forms a dependency cycle in active scope.",
+                    draft.uid, node.uid
+                ));
+            }
+            Some(node) => {
+                let safe_title = sanitize_single_line_label(&node.title, 72);
+                resolved.push(format!(
+                    "[Draft Audit: Target] `{}` declares `depends_on: {}` ({safe_title}) — verify compatibility with prerequisite invariants.",
+                    draft.uid, node.uid
+                ));
+            }
+        }
+    }
+
+    for msg in defects.into_iter().chain(resolved) {
+        push_capped(msg);
+    }
+}
+
+/// Evaluate Stage 5 draft audit blind spots (declared `amends`/`supersedes`/`depends_on` target
+/// resolution, bounded deterministic `unit_params_conflict` checks against matched active ADRs
+/// excluding declared `amends`/`supersedes` targets, and static lint warnings).
 ///
 /// Returns `(draft_audit_blind_spots, has_unit_conflict)`.
 pub fn evaluate_draft_audit_blind_spots(
@@ -706,17 +832,17 @@ pub fn evaluate_draft_audit_blind_spots_with_tracked_files(
     let egress = normalize_retrieval_egress(effective_egress);
     let mut bullets: Vec<String> = Vec::new();
     let mut has_unit_conflict = false;
-    let push_capped = |out: &mut Vec<String>, raw: String| {
-        if out.len() < MAX_DRAFT_AUDIT_BLIND_SPOTS {
+    let mut push_capped = |raw: String| {
+        if bullets.len() < MAX_DRAFT_AUDIT_BLIND_SPOTS {
             let text = truncate_utf8_word_boundary_ellipsis(&raw, MAX_DRAFT_AUDIT_BULLET_CHARS);
-            if !out.contains(&text) {
-                out.push(text);
+            if !bullets.contains(&text) {
+                bullets.push(text);
             }
         }
     };
 
     // 1. Bounded `unit_params_conflict` against matched active ADRs (skipping declared
-    //    `amends:` / `supersedes:` targets per `ADR-20261222-BD73E9`).
+    //    `amends:` / `supersedes:` targets per `ADR-20261222-BD73E9`; `depends_on:` stays eligible).
     for hit in active_hits.iter().take(4) {
         let declared_link = draft
             .amends
@@ -736,43 +862,16 @@ pub fn evaluate_draft_audit_blind_spots_with_tracked_files(
             MAX_DRAFT_UNIT_CLAUSES_PER_DOC,
         ) {
             has_unit_conflict = true;
-            push_capped(
-                &mut bullets,
-                format!(
-                    "[Draft Audit: Unit Conflict] `{}` conflicts with active [{}] on `{dim}` ({detail}); align parameter or declare amends/supersedes.",
-                    draft.uid, hit.uid
-                ),
-            );
+            push_capped(format!(
+                "[Draft Audit: Unit Conflict] `{}` conflicts with active [{}] on `{dim}` ({detail}); align parameter or declare amends/supersedes.",
+                draft.uid, hit.uid
+            ));
         }
     }
 
-    // 2. Declared `amends:` / `supersedes:` target resolution (live snapshot only; skipped offline).
+    // 2. Declared `amends:` / `supersedes:` / `depends_on:` target resolution (live snapshot only).
     if let Some(snap) = snap_opt {
-        for (rel_label, list) in [("amends", &draft.amends), ("supersedes", &draft.supersedes)] {
-            for target_uid in list.iter().take(MAX_DRAFT_LINK_TARGETS) {
-                match find_live_node_ci(snap, namespace, target_uid, egress) {
-                    Some(node) => {
-                        let safe_title = sanitize_single_line_label(&node.title, 72);
-                        push_capped(
-                            &mut bullets,
-                            format!(
-                                "[Draft Audit: Target] `{}` declares `{rel_label}: {}` ({safe_title}) — verify compatibility of unchanged clauses.",
-                                draft.uid, node.uid
-                            ),
-                        );
-                    }
-                    None => {
-                        push_capped(
-                            &mut bullets,
-                            format!(
-                                "[Draft Audit: Target] `{}` declares `{rel_label}: {target_uid}` which is not found in active recallable scope.",
-                                draft.uid
-                            ),
-                        );
-                    }
-                }
-            }
-        }
+        resolve_draft_link_targets(draft, snap, namespace, egress, &mut push_capped);
     }
 
     // 3. Optional broad `path_globs` fanout check (capped to 1 sanitized bullet, strictly after
@@ -786,12 +885,12 @@ pub fn evaluate_draft_audit_blind_spots_with_tracked_files(
             |raw| sanitize_single_line_label(raw, 40),
         )
     {
-        push_capped(&mut bullets, msg);
+        push_capped(msg);
     }
 
     // 4. Static ADR lint hygiene warnings (never raw draft prose).
     for hint in &draft.lint_warning_hints {
-        push_capped(&mut bullets, format!("[Draft Audit: Lint] {hint}"));
+        push_capped(format!("[Draft Audit: Lint] {hint}"));
     }
 
     (bullets, has_unit_conflict)
@@ -950,6 +1049,7 @@ mod tests {
             exclude_path_globs: Vec::new(),
             amends: Vec::new(),
             supersedes: Vec::new(),
+            depends_on: Vec::new(),
             assumptions: Vec::new(),
             revisit_if: Vec::new(),
             distilled_decision_text: String::new(),
@@ -1093,5 +1193,170 @@ mod tests {
                 .any(|b| b.starts_with("[Draft Audit: Scope]")),
             "Scope must never crowd out Unit Conflict or Target alerts: {prio_full:?}"
         );
+    }
+
+    #[test]
+    fn stage5_depends_on_parity_h12_zero_oracle_supersedes_cycle_bfs_and_unit_conflict() {
+        use crate::rcu::{IndexedNode, RcuIndex};
+        use crate::schema::{EdgeRecord, NodeRecord, NodeType, StageStatus};
+
+        let rcu = RcuIndex::new("det");
+        let ns = "ws:stage5-dep";
+        let vec = vec![0.0f32; 384];
+        let mk_node = |rowid: i64, uid: &str, nt: NodeType, title: &str, sens: Sensitivity| {
+            IndexedNode::from_record(&NodeRecord {
+                rowid_id: rowid,
+                uid: uid.to_string(),
+                namespace: ns.to_string(),
+                node_type: nt,
+                title: title.to_string(),
+                body: "## Decision\n\nRPC request timeout must be 200ms.\n".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: sens,
+                model_id: "det".to_string(),
+                rev_seq: 1,
+                wal_seq: rowid,
+                valid_from: "2026-12-01T00:00:00Z".to_string(),
+                valid_until: None,
+                origin_trace_id: None,
+                review_horizon_days: 180,
+                change_reason: None,
+                created_at: "2026-12-01T00:00:00Z".to_string(),
+                updated_at: "2026-12-01T00:00:00Z".to_string(),
+            })
+        };
+
+        rcu.upsert_node(None, mk_node(1, "ADR-PREREQ", NodeType::Decision, "Prereq ADR", Sensitivity::Public), vec.clone(), "2026-12-01T00:00:00Z").unwrap();
+        rcu.upsert_node(None, mk_node(2, "ADR-LOCAL-DEP", NodeType::Decision, "Secret Dep", Sensitivity::LocalOnly), vec.clone(), "2026-12-01T00:00:00Z").unwrap();
+        rcu.upsert_node(None, mk_node(3, "RULE-BAD-TYPE", NodeType::Rule, "Standing Rule", Sensitivity::Public), vec.clone(), "2026-12-01T00:00:00Z").unwrap();
+        rcu.upsert_node(None, mk_node(4, "ADR-ZOMBIE", NodeType::Decision, "Old Superseded", Sensitivity::Public), vec.clone(), "2026-12-01T00:00:00Z").unwrap();
+        rcu.upsert_node(None, mk_node(5, "ADR-NEW-PUB", NodeType::Decision, "Public Replacement", Sensitivity::Public), vec.clone(), "2026-12-01T00:00:00Z").unwrap();
+        rcu.upsert_node(None, mk_node(6, "ADR-RESTAMP", NodeType::Decision, "Existing Restamp", Sensitivity::Public), vec.clone(), "2026-12-01T00:00:00Z").unwrap();
+        rcu.upsert_node(None, mk_node(7, "ADR-CYCLE-B", NodeType::Decision, "Cycle Peer B", Sensitivity::Public), vec.clone(), "2026-12-01T00:00:00Z").unwrap();
+        rcu.upsert_node(None, mk_node(8, "ADR-CYCLE-MID-LOC", NodeType::Decision, "Hidden Mid", Sensitivity::LocalOnly), vec.clone(), "2026-12-01T00:00:00Z").unwrap();
+        rcu.upsert_node(None, mk_node(9, "ADR-CYCLE-C", NodeType::Decision, "Cycle Via Local", Sensitivity::Public), vec, "2026-12-01T00:00:00Z").unwrap();
+
+        let mk_edge = |id: &str, src: &str, dst: &str, rel: EdgeRelation, seq: i64| EdgeRecord {
+            edge_id: id.to_string(),
+            namespace: ns.to_string(),
+            src_uid: src.to_string(),
+            dst_uid: dst.to_string(),
+            relation: rel,
+            weight: 1.0,
+            stage_status: StageStatus::Active,
+            rev_seq: 1,
+            wal_seq: seq,
+            valid_from: "2026-12-01T00:00:00Z".to_string(),
+            valid_until: None,
+            change_reason: None,
+            updated_at: "2026-12-01T00:00:00Z".to_string(),
+        };
+        rcu.apply_edge_mutations(&[
+            mk_edge("E-SUP", "ADR-NEW-PUB", "ADR-ZOMBIE", EdgeRelation::Supersedes, 20),
+            mk_edge("E-CYC-PUB", "ADR-CYCLE-B", "ADR-RESTAMP", EdgeRelation::DependsOn, 21),
+            mk_edge("E-CYC-L1", "ADR-CYCLE-C", "ADR-CYCLE-MID-LOC", EdgeRelation::DependsOn, 22),
+            mk_edge("E-CYC-L2", "ADR-CYCLE-MID-LOC", "ADR-RESTAMP", EdgeRelation::DependsOn, 23),
+        ]);
+        let snap = rcu.load_snapshot();
+
+        // 1. Missing vs LocalOnly produce identical neutral cloud_llm messages (zero H12 oracle).
+        let mk_draft = |uid: &str, deps: Vec<&str>, amends: Vec<&str>| ValidatedDraftAdr {
+            rel_path: format!("docs/adr/{uid}.md"),
+            uid: uid.to_string(),
+            sanitized_heading: "Draft".to_string(),
+            sensitivity: Sensitivity::Shareable,
+            declared_reversibility: Some(Reversibility::OneWayDoor),
+            path_globs: Vec::new(),
+            exclude_path_globs: Vec::new(),
+            amends: amends.into_iter().map(str::to_string).collect(),
+            supersedes: Vec::new(),
+            depends_on: deps.into_iter().map(str::to_string).collect(),
+            assumptions: Vec::new(),
+            revisit_if: Vec::new(),
+            distilled_decision_text: String::new(),
+            raw_body_for_unit_check: "## Decision\n\nRPC request timeout must be 900ms.\n".to_string(),
+            lint_warning_hints: Vec::new(),
+        };
+
+        let (b_missing, _) = evaluate_draft_audit_blind_spots(&mk_draft("ADR-NEW-1", vec!["ADR-MISSING"], vec![]), Some(&snap), ns, "cloud_llm", &[]);
+        let (b_local, _) = evaluate_draft_audit_blind_spots(&mk_draft("ADR-NEW-1", vec!["ADR-LOCAL-DEP"], vec![]), Some(&snap), ns, "cloud_llm", &[]);
+        assert_eq!(
+            b_missing[0].replace("ADR-MISSING", "X"),
+            b_local[0].replace("ADR-LOCAL-DEP", "X"),
+            "missing and local_only depends_on targets must emit identical cloud_llm message"
+        );
+        // strictly_local resolves ADR-LOCAL-DEP cleanly.
+        let (b_local_ok, _) = evaluate_draft_audit_blind_spots(&mk_draft("ADR-NEW-1", vec!["ADR-LOCAL-DEP"], vec![]), Some(&snap), ns, "strictly_local", &[]);
+        assert!(b_local_ok[0].contains("Secret Dep"), "{b_local_ok:?}");
+
+        // 2. Non-Decision/Axiom (`RULE-BAD-TYPE`) and superseded (`ADR-ZOMBIE`) are flagged as defects
+        //    AHEAD of valid resolved `amends:` reminders (defect-first ordering!).
+        let defect_draft = mk_draft(
+            "ADR-NEW-2",
+            vec!["RULE-BAD-TYPE", "ADR-ZOMBIE"],
+            vec!["ADR-PREREQ", "ADR-NEW-PUB"],
+        );
+        let (b_def, _) = evaluate_draft_audit_blind_spots(&defect_draft, Some(&snap), ns, "cloud_llm", &[]);
+        assert_eq!(b_def.len(), 4, "{b_def:?}");
+        assert!(b_def[0].contains("not an active Decision or Axiom"), "{b_def:?}");
+        assert!(b_def[1].contains("superseded in active scope"), "{b_def:?}");
+        assert!(b_def[2].contains("amends: ADR-PREREQ"), "{b_def:?}");
+
+        // 3. Restamp draft detects visible public DependsOn cycle, while a cycle passing through
+        //    a LocalOnly intermediate node does NOT leak under cloud_llm (zero H12 cycle oracle),
+        //    and IS detected under strictly_local!
+        let (b_cyc_pub, _) = evaluate_draft_audit_blind_spots(&mk_draft("ADR-RESTAMP", vec!["ADR-CYCLE-B"], vec![]), Some(&snap), ns, "cloud_llm", &[]);
+        assert!(b_cyc_pub[0].contains("dependency cycle"), "{b_cyc_pub:?}");
+
+        let (b_cyc_loc_cloud, _) = evaluate_draft_audit_blind_spots(&mk_draft("ADR-RESTAMP", vec!["ADR-CYCLE-C"], vec![]), Some(&snap), ns, "cloud_llm", &[]);
+        assert!(!b_cyc_loc_cloud[0].contains("dependency cycle"), "cloud_llm must not traverse LocalOnly mid node: {b_cyc_loc_cloud:?}");
+
+        let (b_cyc_loc_local, _) = evaluate_draft_audit_blind_spots(&mk_draft("ADR-RESTAMP", vec!["ADR-CYCLE-C"], vec![]), Some(&snap), ns, "strictly_local", &[]);
+        assert!(b_cyc_loc_local[0].contains("dependency cycle"), "strictly_local detects cycle via LocalOnly mid: {b_cyc_loc_local:?}");
+
+        // 4. `depends_on:` targets stay eligible for `unit_params_conflict` (unlike `amends:`).
+        let prereq_hit = RecallNodeHit {
+            uid: "ADR-PREREQ".to_string(),
+            namespace: ns.to_string(),
+            node_type: NodeType::Decision,
+            title: "Prereq ADR".to_string(),
+            body: "## Decision\n\nRPC request timeout must be 200ms.\n".to_string(),
+            reversibility: Reversibility::OneWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            sensitivity: Sensitivity::Public,
+            rrf_score: 1.0,
+            valid_from: "2026-12-01".to_string(),
+            wal_seq: 1,
+            review_horizon_days: 180,
+            review_due: false,
+            last_reviewed_at: None,
+            contest_status: None,
+            omitted_clauses: 0,
+            total_clauses: 1,
+            matched_bullet_flags: Vec::new(),
+            bullet_source_indices: Vec::new(),
+            bullet_uncondensed_flags: Vec::new(),
+            stage1_incomplete: false,
+            amended_by: Vec::new(),
+            conflicts_with: Vec::new(),
+        };
+        let (b_unit, has_unit) = evaluate_draft_audit_blind_spots(
+            &mk_draft("ADR-NEW-3", vec!["ADR-PREREQ"], vec![]),
+            Some(&snap),
+            ns,
+            "cloud_llm",
+            &[&prereq_hit],
+        );
+        assert!(has_unit, "depends_on target must still trigger unit_params_conflict: {b_unit:?}");
+        assert!(b_unit[0].starts_with("[Draft Audit: Unit Conflict]"), "{b_unit:?}");
+
+        // 5. Offline (`snap_opt: None`) skips `depends_on:` target resolution cleanly.
+        let (b_off, _) = evaluate_draft_audit_blind_spots(&mk_draft("ADR-NEW-4", vec!["ADR-MISSING"], vec![]), None, ns, "cloud_llm", &[]);
+        assert!(b_off.is_empty(), "offline must skip target resolution: {b_off:?}");
+
+        // 6. Soft hyphen `\u{00AD}` stripped by `sanitize_single_line_label`.
+        assert!(!sanitize_single_line_label("soft\u{00AD}hyphen", 64).contains('\u{00AD}'));
     }
 }

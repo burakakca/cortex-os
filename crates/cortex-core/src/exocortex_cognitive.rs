@@ -11,7 +11,7 @@ pub(crate) use crate::exocortex_matching::{
     rank_axioms_with_overlap_cached_in_corpus, tokens_morphologically_match,
 };
 pub(crate) use crate::exocortex_matching::{
-    compute_workspace_term_df_for_text, match_guardian_watch_domains,
+    compute_workspace_term_df_from_snapshot, match_guardian_watch_domains,
     match_guardian_watch_domains_cached_with_df, rank_axioms_with_overlap,
     rank_axioms_with_overlap_cached_with_df, score_domain_match,
 };
@@ -66,6 +66,8 @@ pub struct SteelmanChallengeResponse {
     pub risk_lens_blind_spots: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drift_blind_spots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_option_blind_spots: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub draft_audit_blind_spots: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -178,9 +180,113 @@ pub fn execute_steelman_challenge_for_paths_with_head_at(
     )
 }
 
+fn evaluate_scip_fanout_for_steelman(
+    code_pool_opt: Option<&SqlitePool>,
+    namespace: &str,
+    egress_mode: &str,
+    changed_files: &[String],
+    risk_lenses: &mut crate::exocortex_risk_lenses::RiskLensOutcome,
+) -> rusqlite::Result<Option<String>> {
+    let Some(code_pool) = code_pool_opt else {
+        return Ok(None);
+    };
+    if changed_files.is_empty() {
+        return Ok(None);
+    }
+    let fanout_dl = std::time::Instant::now() + crate::critic::DEFAULT_STEELMAN_SCIP_DEADLINE;
+    match code_pool.acquire_timeout(std::time::Duration::from_millis(25)) {
+        Ok(Some(code_conn)) => {
+            let _guard = crate::db::code_search_store::SqliteDeadlineGuard::install(
+                &code_conn,
+                Some(fanout_dl),
+            );
+            match crate::exocortex_risk_lenses::evaluate_scip_fanout_risk_lens_guarded(
+                &code_conn,
+                namespace,
+                egress_mode,
+                changed_files,
+                Some(fanout_dl),
+            ) {
+                Ok((alert_opt, degraded_cause)) => {
+                    if let Some(fanout_alert) = alert_opt {
+                        risk_lenses.escalates_rationale = true;
+                        risk_lenses.blind_spots.push(fanout_alert);
+                    }
+                    Ok(degraded_cause.map(str::to_string))
+                }
+                Err(err) if err.to_string().contains("no such table") => Ok(None),
+                Err(err) => Err(err),
+            }
+        }
+        Ok(None) => Ok(Some("steelman_acquire_busy".to_string())),
+        Err(err) if crate::db::code_search_store::is_sqlite_interrupted(&err) => {
+            Ok(Some("steelman_acquire_timeout".to_string()))
+        }
+        Err(err) if crate::db::code_search_store::is_sqlite_busy_or_locked(&err) => {
+            Ok(Some("steelman_acquire_busy".to_string()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn evaluate_drift_for_steelman(
+    snap: &crate::rcu::ActiveSnapshot,
+    dctx_opt: Option<&SteelmanDriftContext<'_>>,
+    active_hits: &[&RecallNodeHit],
+    namespace: &str,
+    egress_mode: &str,
+    now_iso_opt: Option<&str>,
+) -> Option<crate::adr_health::steelman_drift::SteelmanDriftReport> {
+    let dctx = dctx_opt?;
+    if active_hits.is_empty() {
+        return None;
+    }
+    let cap = active_hits
+        .len()
+        .min(crate::adr_health::steelman_drift::MAX_STEELMAN_DRIFT_ADRS);
+    let mut owned_globs: Vec<Vec<String>> = Vec::with_capacity(cap);
+    let mut raw_bodies: Vec<String> = Vec::with_capacity(cap);
+    for hit in active_hits.iter().take(cap) {
+        let full_body = snap
+            .get_live_node_in_namespace(&hit.namespace, &hit.uid)
+            .map(|n| n.body)
+            .unwrap_or_else(|| hit.body.clone());
+        owned_globs.push(crate::path_globs::extract_path_globs_from_text(&full_body));
+        raw_bodies.push(full_body);
+    }
+    let drift_targets: Vec<crate::adr_health::steelman_drift::SteelmanDriftTarget<'_>> = active_hits
+        .iter()
+        .take(cap)
+        .enumerate()
+        .map(|(i, hit)| crate::adr_health::steelman_drift::SteelmanDriftTarget {
+            uid: &hit.uid,
+            body: &raw_bodies[i],
+            valid_from: &hit.valid_from,
+            last_reviewed_at: hit.last_reviewed_at.as_deref(),
+            path_globs: &owned_globs[i],
+            exclude_path_globs: snap.exclude_path_globs_for(&hit.namespace, &hit.uid),
+        })
+        .collect();
+    let fallback_now = crate::util::format_utc_iso8601_from_unix_secs(0);
+    let now_str = now_iso_opt.unwrap_or(fallback_now.as_str());
+    let drift_deadline = std::time::Instant::now() + dctx.budget;
+    Some(crate::adr_health::steelman_drift::evaluate_steelman_drift_bounded(
+        dctx.canon_ws_root,
+        dctx.git_snap,
+        dctx.drift_code_pool,
+        namespace,
+        egress_mode,
+        now_str,
+        dctx.expected_euid,
+        &drift_targets,
+        drift_deadline,
+    ))
+}
+
 /// Full bi-directional Steelman challenge entrypoint supporting optional validated `PROVISIONAL`
-/// draft audit (`draft_adr_path`) and bounded zero-`ssh-keygen` codebase drift signals in a
-/// single query-embedding and workspace-DF pass (`ADR-20261223-4A6AF8`).
+/// draft audit (`draft_adr_path`), direct-snapshot rejected-option recall, and bounded
+/// zero-`ssh-keygen` codebase drift signals in a single query-embedding and snapshot pass
+/// (`ADR-20261223-4A6AF8`, `ADR-20261227-EB62D3`).
 #[allow(clippy::too_many_arguments)]
 pub fn execute_steelman_challenge_with_options(
     cortex_pool: &SqlitePool, code_pool_opt: Option<&SqlitePool>, rcu: &RcuIndex,
@@ -219,8 +325,9 @@ pub fn execute_steelman_challenge_with_options(
             crate::path_globs::PathGlobScopeMode::StrictFilter,
         )?;
 
-    let workspace_df = compute_workspace_term_df_for_text(
-        rcu,
+    let snap = rcu.load_snapshot();
+    let workspace_df = compute_workspace_term_df_from_snapshot(
+        &snap,
         req.namespace,
         req.egress_mode,
         &effective_query,
@@ -265,102 +372,22 @@ pub fn execute_steelman_challenge_with_options(
         req.egress_mode,
         &crate::path_policy_glob::RepoPathPolicy::empty(),
     );
-    let mut scip_timeout_cause: Option<String> = None;
-    if let Some(code_pool) = code_pool_opt
-        && !opts.changed_files.is_empty()
-    {
-        let fanout_dl = std::time::Instant::now() + crate::critic::DEFAULT_STEELMAN_SCIP_DEADLINE;
-        match code_pool.acquire_timeout(std::time::Duration::from_millis(25)) {
-            Ok(Some(code_conn)) => {
-                let _guard = crate::db::code_search_store::SqliteDeadlineGuard::install(
-                    &code_conn,
-                    Some(fanout_dl),
-                );
-                match crate::exocortex_risk_lenses::evaluate_scip_fanout_risk_lens_guarded(
-                    &code_conn,
-                    req.namespace,
-                    req.egress_mode,
-                    opts.changed_files,
-                    Some(fanout_dl),
-                ) {
-                    Ok((alert_opt, degraded_cause)) => {
-                        if let Some(fanout_alert) = alert_opt {
-                            risk_lenses.escalates_rationale = true;
-                            risk_lenses.blind_spots.push(fanout_alert);
-                        }
-                        if let Some(cause) = degraded_cause {
-                            scip_timeout_cause = Some(cause.to_string());
-                        }
-                    }
-                    Err(err) if err.to_string().contains("no such table") => {}
-                    Err(err) => return Err(err),
-                }
-            }
-            Ok(None) => {
-                scip_timeout_cause = Some("steelman_acquire_busy".to_string());
-            }
-            Err(err) if crate::db::code_search_store::is_sqlite_interrupted(&err) => {
-                scip_timeout_cause = Some("steelman_acquire_timeout".to_string());
-            }
-            Err(err) if crate::db::code_search_store::is_sqlite_busy_or_locked(&err) => {
-                scip_timeout_cause = Some("steelman_acquire_busy".to_string());
-            }
-            Err(err) => return Err(err),
-        }
-    }
+    let mut scip_timeout_cause = evaluate_scip_fanout_for_steelman(
+        code_pool_opt,
+        req.namespace,
+        req.egress_mode,
+        opts.changed_files,
+        &mut risk_lenses,
+    )?;
 
-    let snap = rcu.load_snapshot();
-    let computed_drift = if let Some(dctx) = opts.drift_ctx.as_ref()
-        && !active_hits.is_empty()
-    {
-        let mut owned_globs: Vec<Vec<String>> = Vec::with_capacity(
-            active_hits
-                .len()
-                .min(crate::adr_health::steelman_drift::MAX_STEELMAN_DRIFT_ADRS),
-        );
-        let mut raw_bodies: Vec<String> = Vec::with_capacity(owned_globs.capacity());
-        for hit in active_hits
-            .iter()
-            .take(crate::adr_health::steelman_drift::MAX_STEELMAN_DRIFT_ADRS)
-        {
-            let full_body = snap
-                .get_live_node_in_namespace(&hit.namespace, &hit.uid)
-                .map(|n| n.body)
-                .unwrap_or_else(|| hit.body.clone());
-            owned_globs.push(crate::path_globs::extract_path_globs_from_text(&full_body));
-            raw_bodies.push(full_body);
-        }
-        let drift_targets: Vec<crate::adr_health::steelman_drift::SteelmanDriftTarget<'_>> =
-            active_hits
-                .iter()
-                .take(crate::adr_health::steelman_drift::MAX_STEELMAN_DRIFT_ADRS)
-                .enumerate()
-                .map(|(i, hit)| crate::adr_health::steelman_drift::SteelmanDriftTarget {
-                    uid: &hit.uid,
-                    body: &raw_bodies[i],
-                    valid_from: &hit.valid_from,
-                    last_reviewed_at: hit.last_reviewed_at.as_deref(),
-                    path_globs: &owned_globs[i],
-                    exclude_path_globs: snap.exclude_path_globs_for(&hit.namespace, &hit.uid),
-                })
-                .collect();
-        let fallback_now = crate::util::format_utc_iso8601_from_unix_secs(0);
-        let now_str = opts.now_iso_opt.unwrap_or(fallback_now.as_str());
-        let drift_deadline = std::time::Instant::now() + dctx.budget;
-        Some(crate::adr_health::steelman_drift::evaluate_steelman_drift_bounded(
-            dctx.canon_ws_root,
-            dctx.git_snap,
-            dctx.drift_code_pool,
-            req.namespace,
-            req.egress_mode,
-            now_str,
-            dctx.expected_euid,
-            &drift_targets,
-            drift_deadline,
-        ))
-    } else {
-        None
-    };
+    let computed_drift = evaluate_drift_for_steelman(
+        &snap,
+        opts.drift_ctx.as_ref(),
+        &active_hits,
+        req.namespace,
+        req.egress_mode,
+        opts.now_iso_opt,
+    );
     let drift_ref = opts.prebuilt_drift.or(computed_drift.as_ref());
     let drift_blind_spots: Vec<String> = drift_ref
         .map(|d| d.bullets.clone())
@@ -374,6 +401,17 @@ pub fn execute_steelman_challenge_with_options(
             .clone()
             .or_else(|| Some("steelman_drift_timeout".to_string()));
     }
+
+    let rejected_option_blind_spots =
+        crate::exocortex_rejected_options::scan_rejected_option_blind_spots(
+            &snap,
+            req.namespace,
+            req.egress_mode,
+            req.decision_summary,
+            opts.draft,
+            opts.now_iso_opt,
+            workspace_df.as_ref(),
+        );
 
     let (draft_audit_blind_spots, draft_has_unit_conflict) = match opts.draft {
         Some(draft) => crate::exocortex_steelman_draft::evaluate_draft_audit_blind_spots_with_tracked_files(
@@ -455,6 +493,7 @@ pub fn execute_steelman_challenge_with_options(
         scip_impact_blind_spots: Vec::new(),
         risk_lens_blind_spots: risk_lenses.blind_spots,
         drift_blind_spots,
+        rejected_option_blind_spots,
         draft_audit_blind_spots,
         scip_timed_out: scip_timeout_cause.is_some(),
         scip_timeout_cause,

@@ -76,6 +76,7 @@ pub mod exocortex_calibrate;
 pub(crate) mod exocortex_cognitive;
 pub mod exocortex_dialectic;
 pub(crate) mod exocortex_matching;
+pub mod exocortex_rejected_options;
 pub mod exocortex_risk_lenses;
 pub(crate) mod exocortex_socratic;
 pub mod exocortex_steelman_draft;

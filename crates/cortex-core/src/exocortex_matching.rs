@@ -38,12 +38,23 @@ impl WorkspaceTermDf {
         egress_mode: &str,
         query_terms: &[String],
     ) -> Option<Self> {
+        let snap = rcu.load_snapshot();
+        Self::compute_from_snapshot(&snap, namespace, egress_mode, query_terms)
+    }
+
+    /// Compute document frequencies over an already-loaded [`crate::rcu::ActiveSnapshot`] so
+    /// callers share one snapshot view across DF estimation and direct-snapshot scanning.
+    pub(crate) fn compute_from_snapshot(
+        snap: &crate::rcu::ActiveSnapshot,
+        namespace: &str,
+        egress_mode: &str,
+        query_terms: &[String],
+    ) -> Option<Self> {
         if query_terms.is_empty() {
             return None;
         }
         let eff_egress = crate::retrieval::normalize_retrieval_egress(egress_mode);
-        let snap = rcu.load_snapshot();
-        let live_nodes = crate::retrieval::collect_live_namespace_nodes(&snap, namespace, eff_egress);
+        let live_nodes = crate::retrieval::collect_live_namespace_nodes(snap, namespace, eff_egress);
         let total_docs = live_nodes.len();
         if total_docs < MIN_CORPUS_DOCS_FOR_DF_PRUNING {
             return None;
@@ -60,7 +71,7 @@ impl WorkspaceTermDf {
                     break;
                 }
                 for raw_tok in slice.split(|c: char| !c.is_alphanumeric()) {
-                    if raw_tok.len() < 3 {
+                    if raw_tok.chars().count() < 2 {
                         continue;
                     }
                     lower_buf.clear();
@@ -99,6 +110,11 @@ impl WorkspaceTermDf {
     }
 
     #[inline]
+    pub(crate) fn doc_freq_opt(&self, term: &str) -> Option<usize> {
+        self.df_by_term.get(term).copied()
+    }
+
+    #[inline]
     fn is_ubiquitous_non_anchor(&self, term: &str) -> bool {
         let df = self.df_by_term.get(term).copied().unwrap_or(0);
         if df * 10 > self.total_docs * 4 {
@@ -108,7 +124,7 @@ impl WorkspaceTermDf {
     }
 }
 
-fn is_domain_stopword(t: &str) -> bool {
+pub(crate) fn is_domain_stopword(t: &str) -> bool {
     matches!(t, "and" | "the" | "for" | "with" | "from" | "into" | "that")
         || matches!(t, "this" | "are" | "not" | "use" | "via" | "of" | "in")
         || matches!(t, "to" | "on" | "at" | "by" | "an" | "as" | "or" | "is")
@@ -117,7 +133,7 @@ fn is_domain_stopword(t: &str) -> bool {
         || matches!(t, "must" | "should" | "never" | "always")
 }
 
-fn tokenize_domain_terms(text: &str) -> Vec<String> {
+pub(crate) fn tokenize_domain_terms(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for tok in crate::util::normalize_unicode_lower(text)
         .split(|c: char| !c.is_alphanumeric())
@@ -170,7 +186,7 @@ pub(crate) fn tokens_morphologically_match(a: &str, b: &str) -> bool {
 /// Extract structurally specific raw code-shaped identifiers (`snake_case`, `CamelCase`, `::`,
 /// letter+digit tokens) and ALL-CAPS acronyms (`SQL`, `OIDC`, `MCP`, `JWT`, `PII`, `BOLA`)
 /// without any language-specific static denylist (`ADR-0008`).
-fn extract_specific_raw_tokens(text: &str) -> (Vec<String>, Vec<String>) {
+pub(crate) fn extract_specific_raw_tokens(text: &str) -> (Vec<String>, Vec<String>) {
     let mut code_tokens = Vec::new();
     let mut acronyms = Vec::new();
     for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':' && c != '-') {
@@ -219,14 +235,14 @@ fn corpus_term_doc_freq(term: &str, entry_token_sets: &[Vec<String>]) -> usize {
         .count()
 }
 
-pub(crate) fn compute_workspace_term_df_for_text(
-    rcu: &RcuIndex,
+pub(crate) fn compute_workspace_term_df_from_snapshot(
+    snap: &crate::rcu::ActiveSnapshot,
     namespace: &str,
     egress_mode: &str,
     text: &str,
 ) -> Option<WorkspaceTermDf> {
     let query_terms = tokenize_domain_terms(text);
-    WorkspaceTermDf::compute(rcu, namespace, egress_mode, &query_terms)
+    WorkspaceTermDf::compute_from_snapshot(snap, namespace, egress_mode, &query_terms)
 }
 
 fn is_term_strict_code_or_acronym_anchor(
