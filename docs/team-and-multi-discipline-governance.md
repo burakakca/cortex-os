@@ -1,9 +1,11 @@
 # CORTEX-OS Team & Multi-Discipline Governance Guide
 
-- **Document Scope:** Layered Governance Model (Enforcement Plane L1–L3 vs. Cognitive Plane L4 + Orthogonal `ADR-0004` RBAC Axis), Orthogonal `--template` × `--preset` Reconciliation & Decoupled Personal ZPD (`ADR-0024`), Solo vs. Team Operational Matrix, All 6 Canonical Live-Verified Schemas (`org-policy.yaml`, `policy.lock.json` `v1.3` with `15` `PolicyControls`, `parent_controls_floor` & Glob-Subsumption Ratchet, `_genesis/constitution.yaml`, `_genesis/maintainers.toml`, Hardened `.cortex-pack/**.pack` vs. `RulePackManifest` `v1.1` [`ADR-0025`], `$CORTEX_HOME/profile.yaml` & Multi-Sig Git ADRs), Uniform Quorum-1 / Unsigned-`/dev/tty` Closure Across All 10 Surfaces, Multi-Discipline Context-Driven Activation Playbook, and `cortex-os` Self-Dogfooding Reference
+> [!NOTE]
+> **Who this is for:** Tech leads and platform teams rolling out multi-person approvals (`_genesis/maintainers.toml`), folder-scoped RBAC and vetoes, immutable `policy.lock.json` ratchets, and multi-sig ADRs. Solo developers do not need this guide—start with [How CORTEX-OS Works](./how-cortex-os-works.md) and [Everyday Workflows](./everyday-workflows.md).
+
 - **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
 - **Governing ADRs:** See the canonical [Sealed Architecture Decision Records (`ADR-0001..ADR-20261227-84F0B9`)](./README.md#sealed-architecture-decision-records).
-- **Navigation:** [Home (`README.md`)](../README.md) · [Product Overview](./product-overview-and-getting-started.md) · [Architecture](./architecture-and-internals.md) · [Features & CLI Reference](./features-and-cli-guide.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Integrations & Isolation](./integrations-and-isolation.md) · [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) · [Versioning](./versioning-and-release-architecture.md)
+- **Navigation:** [Home (`README.md`)](../README.md) · [Docs Index](./README.md) · [Getting Started](./product-overview-and-getting-started.md) · [CLI Reference](./features-and-cli-guide.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Integrations & Isolation](./integrations-and-isolation.md)
 
 ---
 

@@ -1,8 +1,10 @@
 # CORTEX-OS Integrations, CI Governance, and Isolation Guide
 
-- **Document Scope:** 5 First-Class Agent Harnesses (**Google Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Pi Coding Agent**), Gemini CLI Retirement & `--target gemini-legacy`, 6-Harness Owning-Harness-Only Internal Runtime Path Policy (`ADR-0005` §4, `ADR-0014` §1, `ADR-0020` 4-Root Antigravity Parity), `ADR-0019` Execution-Plane Delegation Boundary, `ADR-0020..0022` Path-Tier/Git/CLI Hardening, `strictly_local` Prompt-Hook Notice (`H7`), Live `active_paths` Forwarding & Unified 6-Harness `Stop` Diagnostics + Workspace-Bound Async Transcript Sync & Telemetry (`ADR-0016`), Managed `.git/hooks` (`--git-hooks`), Non-Destructive `cortex upgrade --restart-service`, GitHub Actions `cortex ci-check` (Tier 1 & Sharded Tier 2 `RISK-019-SCIP`) & 7-Job `rust-ci`, `SCIP` OS Sandboxes & Devcontainer Templates, `cortex orchestrate` Meta-Harness, `cortex service` & Self-Hosted Services (`cortex relay serve`, `cortex ui`), `DOC-01..DOC-14` Doctor Matrix, and §6.1 Troubleshooting & Recovery
+> [!NOTE]
+> **Who this is for:** Developers and DevOps engineers wiring AI coding tools (`antigravity`, `claude`, `cursor`, `opencode`, `pi`), GitHub Actions CI (`cortex ci-check`), OS sandboxes, background daemon services (`cortex service`), or troubleshooting with `cortex doctor`. New to CORTEX-OS? Start with [How CORTEX-OS Works](./how-cortex-os-works.md) or [Getting Started](./product-overview-and-getting-started.md).
+
 - **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
-- **Navigation:** [Home (`README.md`)](../README.md) | [Docs Index & ADR Registry](./README.md#sealed-architecture-decision-records) | [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) | [Security Hardening](./security-hardening-and-trust-boundaries.md) | [Architecture](./architecture-and-internals.md) | [Features & CLI Reference](./features-and-cli-guide.md) | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) | [Versioning](./versioning-and-release-architecture.md)
+- **Navigation:** [Home (`README.md`)](../README.md) · [Docs Index](./README.md) · [Everyday Workflows](./everyday-workflows.md) · [CLI Reference](./features-and-cli-guide.md) · [Team Governance](./team-and-multi-discipline-governance.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Architecture](./architecture-and-internals.md)
 
 ---
 

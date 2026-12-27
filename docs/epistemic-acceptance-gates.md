@@ -1,8 +1,10 @@
 # CORTEX-OS Epistemic Acceptance Gates & Team ADR Governance
 
-- **Document Scope:** Epistemic Trust Tiers (`PROVISIONAL` -> `HUMAN_VERIFIED` -> `CONSTITUTIONAL`), SQLite Migration v5 Shadow Buffer (`shadow_rule_candidates`, `AC-06.1` Subagent Quarantine), Unified 4-Path Atomic `SUPERSEDES` & Typed `ApprovalAttestation`, Mandatory Physical `/dev/tty` 4-Digit PIN, WebAuthn UV & Uniform Quorum-1 Closure (`ADR-0004`), Team ADR Co-Signing & Veto Governance, Negation-Safe `U-Gate` v2 (`ADR-0008`/`ADR-0015`/`ADR-0029`/`ADR-0030`) & 6/6-Harness Async Passive `Stop`-Hook Sync (`ADR-0016`), Live Epistemic Acceptance Gates (`ADR-0014`/`ADR-0019`–`0022`), and the 6-Layer `cortex eval --suite all` (`offline_smoke` vs. `neural_semantic`) + Opt-In Blind LLM A/B Benchmark Gates
+> [!NOTE]
+> **Who this is for:** Reviewers, architects, and contributors inspecting how CORTEX-OS enforces trust tiers (`PROVISIONAL` → `HUMAN_VERIFIED` → `CONSTITUTIONAL`), human PIN/SSHSIG verification, passive rule-capture filtering (`U-Gate v2`), and quantitative evaluation suites (`cortex eval`). For everyday usage, start with [How CORTEX-OS Works](./how-cortex-os-works.md).
+
 - **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
-- **Navigation:** [Home (`README.md`)](../README.md) | [Docs Index & ADR Registry](./README.md#sealed-architecture-decision-records) | [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) | [Security Hardening](./security-hardening-and-trust-boundaries.md) | [Architecture](./architecture-and-internals.md) | [Features & CLI Reference](./features-and-cli-guide.md) | [Integrations & Isolation](./integrations-and-isolation.md) | [Contributing](../CONTRIBUTING.md)
+- **Navigation:** [Home (`README.md`)](../README.md) · [Docs Index](./README.md) · [Team Governance](./team-and-multi-discipline-governance.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Architecture](./architecture-and-internals.md) · [CLI Reference](./features-and-cli-guide.md) · [Contributing](../CONTRIBUTING.md)
 
 ---
 

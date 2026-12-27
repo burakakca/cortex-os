@@ -1,8 +1,10 @@
 # CORTEX-OS x Google Antigravity (`agy` CLI / IDE / 2.0) — Hands-On Demo & Reproduction Guide
 
-- **Document Scope:** End-to-End Multi-Tenant `checkout-api` Lab Exercising Google Antigravity (`agy` CLI / IDE / 2.0), 5-Tool `+0 MB` Exocortex MCP Bridge, `PreInvocation` / `PreToolUse` / `Stop` Hooks, Scoped Access Grants, `U-Gate` v2 & `cortex_teach_rule`, 4-Tier Path Protection, `ci-check`, `critic`, `orchestrate`, `cortex upgrade --restart-service`, and `cortex doctor`
+> [!NOTE]
+> **Who this is for:** Developers who want a hands-on 30–45 minute workshop exercising every CORTEX-OS layer (hooks, 6 MCP tools, temporary grants, `ci-check`, `orchestrate`, `upgrade`, and `doctor`) in an isolated directory. Want the 5-minute overview first? Read [How CORTEX-OS Works](./how-cortex-os-works.md).
+
 - **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
-- **Navigation:** [Home (`README.md`)](../README.md) · [Product Overview](./product-overview-and-getting-started.md) · [Integrations & Isolation](./integrations-and-isolation.md) · [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Features & CLI Reference](./features-and-cli-guide.md)
+- **Navigation:** [Home (`README.md`)](../README.md) · [How It Works](./how-cortex-os-works.md) · [Everyday Workflows](./everyday-workflows.md) · [Getting Started](./product-overview-and-getting-started.md) · [Docs Index](./README.md) · [CLI Reference](./features-and-cli-guide.md)
 
 This guide is a step-by-step engineering lab where you build a realistic multi-tenant TypeScript microservice (**`checkout-api`**) inside an empty directory and exercise every layer of **CORTEX-OS** end-to-end.
 
@@ -38,7 +40,7 @@ flowchart TD
     subgraph Daemon["Terminal 1: cortex serve / cortex service (0600 UDS + RCU + Dual-SQLite)"]
         UDS["daemon.sock (EUID Check + ws_cap.token)"]
         MEM["Hybrid Memory (1200-tok TR/EN BPE + Delta Dedup + RRF k=60)"]
-        EXO["Exocortex (steelman / socratic / teach_rule / request_access + constitution.yaml)"]
+        EXO["Exocortex (steelman / socratic / teach_rule / request_access / adr_health + constitution.yaml)"]
         GRANTS["$CORTEX_HOME/grants/ (BLAKE3_keyed MAC + HEAD Receipts)"]
         UG["Language-Agnostic U-Gate v2 (E5 DecisionHead + shadow_rule_candidates)"]
     end
@@ -47,7 +49,7 @@ flowchart TD
         CI["cortex ci-check --tier 1 (grant-blind, EXIT 0 / 1 / 78 / 79)"]
         CRIT["cortex critic (.cortex-pack STRIDE-001, confidence >= 0.75)"]
         ORCH["cortex orchestrate --runner srt (EXIT 0 / 80 / 81)"]
-        UPG["cortex upgrade --restart-service / cortex policy / cortex doctor (DOC-01..13)"]
+        UPG["cortex upgrade --restart-service / cortex policy / cortex doctor (DOC-01..14)"]
     end
 
     USER --> AGY & OTHER
@@ -372,7 +374,7 @@ cd ~/cortex-antigravity-demo
 agy
 ```
 
-Inside `agy`, run `/mcp` and verify `cortex-os` is connected with all **5** Exocortex tools (`recall_context`, `cortex_steelman_challenge`, `cortex_teach_rule`, `cortex_socratic_explain`, **`cortex_request_access`**) and 5 workflow prompts (`prompts/list` / `prompts/get`).
+Inside `agy`, run `/mcp` and verify `cortex-os` is connected with all **6** Exocortex tools (`recall_context`, `cortex_steelman_challenge`, `cortex_teach_rule`, `cortex_socratic_explain`, **`cortex_request_access`**, and **`cortex_adr_health`**) and **6** workflow prompts (`prompts/list` / `prompts/get`).
 
 ---
 
@@ -776,7 +778,7 @@ All commands below reuse your `$CORTEX_HOME` demo state safely without touching 
 # 1. Preview managed template status & out-of-tree `$CORTEX_HOME/upgrades/<ws>/` lifecycle (`DOC-10`, strictly read-only)
 cortex upgrade --dry-run --cortex-home "$CORTEX_HOME" --json
 
-# 2. Inspect the 5 MCP workflow prompts over stdio (prompts/list)
+# 2. Inspect the 6 MCP workflow prompts over stdio (prompts/list)
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}' \
   '{"jsonrpc":"2.0","id":2,"method":"prompts/list"}' \
   | cortex mcp-stdio --workspace "$PWD"

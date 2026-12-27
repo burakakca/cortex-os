@@ -1,9 +1,11 @@
 # CORTEX-OS Architecture and Internal Mechanics
 
-- **Document Scope:** Internal Data Structures, 3-Tier `CommandInitPolicy`, Dual-SQLite (`Migration v6`, `3.6.0`) + `events.sqlite` + `relay.sqlite` Schemas, Layer 5 Local Quality Telemetry (`metrics.jsonl`), Lock-Free `RCU` (`CXSNAP38` + `IVF`), Signed Git ADR Lifecycle Ledger (`_cortex/adr_lifecycle.json`), Triple-Target Neural `multilingual-e5-small` Runtime, Hybrid Retrieval, `PreInvocation` XML Redesign & Grounded Cognitive Assemblers (`exocortex_cognitive.rs`), Negation-Safe `U-Gate` v2 (`ADR-0015`) & 6-Harness `Stop` Sync (`ADR-0016`), `Cortex Relay` E2EE, and `Upgrade`/`Grants`/`RepoPathPolicy` Internals
+> [!NOTE]
+> **Who this is for:** Rust contributors and systems architects diving under the hood—SQLite schemas, lock-free RCU memory snapshots (`CXSNAP38`), local neural embeddings, hybrid retrieval, and encrypted relay internals. Looking for a high-level overview first? Read [How CORTEX-OS Works](./how-cortex-os-works.md).
+
 - **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
 - **Workspace Crates:** `crates/cortex-sys`, `crates/cortex-core`, `crates/cortex-admin` (`publish = false`, `semver_check = false` per [ADR-0011](./adr/ADR-0011-user-configurable-repo-path-policy-and-ratchet.md)) & `crates/cortex-cli`
-- **Navigation:** [Home (`README.md`)](../README.md) | [Docs Index & ADR Registry](./README.md) | [Features & CLI Reference](./features-and-cli-guide.md) | [Team Governance](./team-and-multi-discipline-governance.md) | [Security Hardening](./security-hardening-and-trust-boundaries.md) | [Integrations & Isolation](./integrations-and-isolation.md) | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md)
+- **Navigation:** [Home (`README.md`)](../README.md) · [Docs Index](./README.md) · [How It Works](./how-cortex-os-works.md) · [CLI Reference](./features-and-cli-guide.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md)
 
 ---
 
