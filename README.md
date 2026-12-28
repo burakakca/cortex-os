@@ -25,7 +25,7 @@ flowchart LR
 2. **Protects your workspace before tools run:** Fast (`< 15 ms`) local hooks block secret reads (`.env*`), prevent edits to safety configs, and stop agents from approving their own rules—humans confirm permanent rules with a quick 4-digit terminal PIN.
 3. **Enforces decisions in Pull Requests:** A fast CI gate (`cortex ci-check`) catches net-new rule breaks and lint suppressions, links failures back to the governing ADR, and tolerates old legacy code you merely moved or renamed.
 
-*New to CORTEX-OS? Start with the 5-minute conceptual tour in [How CORTEX-OS Works](docs/how-it-works.md) or copy-paste recipes in [Everyday Workflows](docs/everyday-workflows.md).*
+*New to CORTEX-OS? Browse the **[Live Demo ADR Portal](https://burakakca.github.io/cortex-os/)** (plus the zero-write [vanilla preview](https://burakakca.github.io/cortex-os/vanilla/)) built from [`examples/ts-payments-api/`](examples/ts-payments-api/), take the 5-minute conceptual tour in [How CORTEX-OS Works](docs/how-it-works.md), or jump into [Everyday Workflows](docs/everyday-workflows.md).*
 
 ---
 
@@ -147,9 +147,9 @@ Running bare `cortex adr health --vanilla` and `cortex adr site --vanilla` (zero
 | `aws/aws-sdk-pandas` | Python (AWS) | `adr` | 9 | 0 | 0 | 9 / 9 |
 | **Total** | **4 languages** | **5 / 5 zero-flag** | **190** | **4 verified upstream bugs** | **0** | **87 / 87** |
 
-### 2. Self-Contained TypeScript Executable ADR Showcase (`examples/ts-payments-api/`)
+### 2. Live Demo Portal & TypeScript Executable ADR Showcase (`examples/ts-payments-api/`)
 
-Explore [`examples/ts-payments-api/`](examples/ts-payments-api/) for a complete non-Rust TypeScript API with 3 ADRs (`ADR-0001` integer cents, `ADR-0002` parameterized SQL, `ADR-0003` charge idempotency depending on `ADR-0001`), 2 AST CI rules, a 5-line GitHub Action workflow, an offline static ADR portal, and a reproducible [`demo.tape`](examples/ts-payments-api/demo.tape) script.
+Browse the **[Live Static ADR Demo Portal](https://burakakca.github.io/cortex-os/)** (with `Enforced in CI` badges, constitution axioms, and live `Depends on` graph edges—plus the zero-write **[vanilla unsealed preview](https://burakakca.github.io/cortex-os/vanilla/)**) generated directly from [`examples/ts-payments-api/`](examples/ts-payments-api/). The example includes 3 ADRs (`ADR-0001` integer cents, `ADR-0002` parameterized SQL, `ADR-0003` charge idempotency depending on `ADR-0001`), 2 AST CI rules, a 5-line GitHub Action workflow, and a reproducible [`demo.tape`](examples/ts-payments-api/demo.tape) script.
 
 <details>
 <summary>View TypeScript showcase output: <code>cortex ci-check --tier 1</code> blocking a float regression with <code>ADR-0001</code> attribution &amp; static portal generation</summary>

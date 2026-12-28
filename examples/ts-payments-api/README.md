@@ -1,6 +1,6 @@
 # `ts-payments-api` — TypeScript Executable ADR Showcase
 
-A minimal, self-contained TypeScript payments API demonstrating CORTEX-OS outside Rust:
+A minimal, self-contained TypeScript payments API demonstrating CORTEX-OS outside Rust—deployed live at the **[Static ADR Demo Portal](https://burakakca.github.io/cortex-os/)** *(and zero-write [vanilla preview](https://burakakca.github.io/cortex-os/vanilla/))* via GitHub Pages:
 
 - **3 ADRs (`docs/adr/`):** integer minor units (`ADR-0001`), parameterized SQL (`ADR-0002`), and charge idempotency keys (`ADR-0003`, `depends_on: [ADR-0001]`).
 - **2 executable AST rules (`rules/`):** `NO-FLOAT-FOR-MONEY` (`enforces: ["ADR-0001"]`) and `NO-RAW-SQL-INTERPOLATION` (`enforces: ["ADR-0002"]`).
