@@ -4,16 +4,14 @@
 #![forbid(unsafe_code)]
 
 use super::cmd_classifier::{CmdMeta, is_null_device};
-use super::deobfuscate::{
-    DeobfuscateVariant, deobfuscate_variants_detailed, expand_known_vars,
-    glob_matches_protected_target_with_policy,
-};
 use super::home_env::{
     check_home_env_path, has_inner_shell_delims, is_benign_system_token, is_http_url,
-    is_real_abs_in_script, looks_like_shell_path, looks_like_shell_path_with_policy,
-    strip_file_uri,
+    looks_like_shell_path, looks_like_shell_path_with_policy, strip_file_uri,
 };
 use super::protected_targets::{ScanIntent, ShellTargetHit};
+use super::secret_globs::{
+    expand_comma_braces, expand_known_vars, glob_matches_protected_target_with_policy,
+};
 use super::shell_lexer::ShellWord;
 use super::shell_quotes::scan_command_subtokens;
 use crate::harnesses::path_namei::{
@@ -24,7 +22,6 @@ use crate::harnesses::path_policy::{
     is_bare_backslash_escape, is_other_user_tilde_path, is_protected_ancestor_dir_ctx,
     is_protected_governance_path_ctx, is_secret_or_external_path_ctx, is_windows_drive_path,
 };
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 const MAX_DIR_STACK_DEPTH: usize = 64;
@@ -233,7 +230,7 @@ pub(super) enum PendingCwdOp {
 }
 
 fn extract_pwsh_cwd_flag_arg(tok: &str) -> Option<Option<&str>> {
-    let rest = super::powershell::strip_powershell_dash_prefix(tok)?;
+    let rest = tok.trim().strip_prefix('-').filter(|r| !r.is_empty())?;
     if let Some((flag, rhs)) = rest.split_once([':', '=']) {
         let f_low = flag.to_ascii_lowercase();
         if matches!(f_low.as_str(), "path" | "literalpath") {
@@ -289,7 +286,7 @@ impl PendingCwdOp {
                         }
                         return;
                     }
-                    if super::powershell::strip_powershell_dash_prefix(&word.assembled).is_some() {
+                    if word.assembled.trim().starts_with('-') && word.assembled.trim().len() > 1 {
                         *arg = Some((word.assembled.clone(), true));
                         return;
                     }
@@ -312,7 +309,8 @@ impl PendingCwdOp {
                         }
                         return;
                     }
-                    if super::powershell::strip_powershell_dash_prefix(&word.assembled).is_some()
+                    if word.assembled.trim().starts_with('-')
+                        && word.assembled.trim().len() > 1
                         && arg.is_none()
                     {
                         *arg = Some((word.assembled.clone(), true));
@@ -378,44 +376,6 @@ pub(super) fn is_ancestor_destructive_cmd(cmd_base: Option<&str>, meta: &CmdMeta
         Some("find") => meta.has_find_exec,
         _ => false,
     }
-}
-
-/// Return `true` iff inline script source contains directory-deletion/rename/perm/archive ops.
-pub(super) fn script_contains_destructive_dir_op(text: &str) -> bool {
-    let compact: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let lower = compact.to_ascii_lowercase();
-    [
-        "shutil.rmtree",
-        "shutil.move",
-        "os.rename",
-        "os.replace",
-        "os.remove",
-        "os.unlink",
-        "os.rmdir",
-        "os.removedirs",
-        "os.chmod",
-        "os.chown",
-        ".rmdir(",
-        ".rename(",
-        ".replace(",
-        ".unlink(",
-        "tarfile",
-        "zipfile",
-        "rmsync(",
-        "rmdirsync(",
-        "renamesync(",
-        "unlinksync(",
-        "chmodsync(",
-        "chownsync(",
-        "promises.rm",
-        "promises.rename",
-        "promises.rmdir",
-        "fileutils.rm",
-        "fileutils.mv",
-        "rmtree(",
-    ]
-    .iter()
-    .any(|pat| lower.contains(pat))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -581,35 +541,6 @@ pub(super) fn push_unique_hit(hits: &mut Vec<ShellTargetHit>, hit: ShellTargetHi
     }
 }
 
-fn adjust_synthesized_root_variant<'a>(
-    orig_assembled: &str,
-    variant: &'a DeobfuscateVariant,
-    ctx: &PathContext<'_>,
-) -> Cow<'a, str> {
-    if !variant.stripped_leading_var_before_slash {
-        return Cow::Borrowed(&variant.text);
-    }
-    if let Some((orig_lhs, orig_rhs)) = orig_assembled.split_once('=')
-        && let Some((v_lhs, v_rhs)) = variant.text.split_once('=')
-        && orig_lhs == v_lhs
-        && !strip_file_uri(orig_rhs).starts_with(['/', '\\'])
-        && v_rhs.starts_with('/')
-    {
-        let rel = v_rhs.trim_start_matches('/');
-        if !rel.is_empty() && !is_real_abs_in_script(v_rhs, ctx) {
-            return Cow::Owned(format!("{v_lhs}={rel}"));
-        }
-        return Cow::Borrowed(&variant.text);
-    }
-    if !strip_file_uri(orig_assembled).starts_with(['/', '\\']) && variant.text.starts_with('/') {
-        let rel = variant.text.trim_start_matches('/');
-        if !rel.is_empty() && !is_real_abs_in_script(&variant.text, ctx) {
-            return Cow::Borrowed(rel);
-        }
-    }
-    Cow::Borrowed(&variant.text)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_word_hits(
     word: &ShellWord,
@@ -617,7 +548,6 @@ pub(super) fn check_word_hits(
     ancestor_guard: bool,
     cwd: &ShellCwdState,
     link_op: bool,
-    eval_tainted: bool,
     vars: &HashMap<String, String>,
     ctx: &PathContext<'_>,
 ) -> Vec<ShellTargetHit> {
@@ -627,13 +557,7 @@ pub(super) fn check_word_hits(
     } else {
         ScanIntent::WriteOrExec
     };
-    let default_reason = if link_op {
-        Some("link_op_forbidden")
-    } else if eval_tainted {
-        Some("eval_tainted")
-    } else {
-        None
-    };
+    let default_reason = link_op.then_some("link_op_forbidden");
     let to_hit = |sh: SingleHit| match sh {
         SingleHit::Protected(tok) => ShellTargetHit {
             rule_id: "guard.shell.protected-target",
@@ -688,36 +612,37 @@ pub(super) fn check_word_hits(
             push_unique_hit(&mut hits, prot(exp));
         }
     }
-    let deob = deobfuscate_variants_detailed(&word.assembled);
-    if word.has_unquoted_brace && deob.overflow && !is_http_url(&word.assembled) {
-        push_unique_hit(
-            &mut hits,
-            ShellTargetHit {
-                rule_id: "guard.shell.obfuscated-glob",
-                matched_token: word.assembled.clone(),
-                intent: ScanIntent::WriteOrExec,
-                non_grantable_reason: Some(if link_op {
-                    "link_op_forbidden"
-                } else {
-                    "obfuscated_glob"
-                }),
-                is_dir_target: false,
-            },
-        );
-    }
-    for v in &deob.variants {
-        let eff_v = adjust_synthesized_root_variant(&word.assembled, v, ctx);
-        if let Some(hit) =
-            check_token(&eff_v, word.is_cmd_pos, intent, allow_glob, ancestor_guard, cwd, ctx)
-        {
-            push_unique_hit(&mut hits, to_hit(hit));
+    if word.has_unquoted_brace {
+        let (expanded, overflow) = expand_comma_braces(&word.assembled);
+        if overflow && !is_http_url(&word.assembled) {
+            push_unique_hit(
+                &mut hits,
+                ShellTargetHit {
+                    rule_id: "guard.shell.obfuscated-glob",
+                    matched_token: word.assembled.clone(),
+                    intent: ScanIntent::WriteOrExec,
+                    non_grantable_reason: Some(if link_op {
+                        "link_op_forbidden"
+                    } else {
+                        "obfuscated_glob"
+                    }),
+                    is_dir_target: false,
+                },
+            );
         }
-        if cwd.cwd_home
-            && !word.is_cmd_pos
-            && !eff_v.starts_with(['-', '/'])
-            && is_secret_or_external_path_ctx(&format!("~/{}", eff_v.trim_start_matches("./")), ctx)
-        {
-            push_unique_hit(&mut hits, prot(word.assembled.clone()));
+        for v in &expanded {
+            if let Some(hit) =
+                check_token(v, word.is_cmd_pos, intent, allow_glob, ancestor_guard, cwd, ctx)
+            {
+                push_unique_hit(&mut hits, to_hit(hit));
+            }
+            if cwd.cwd_home
+                && !word.is_cmd_pos
+                && !v.starts_with(['-', '/'])
+                && is_secret_or_external_path_ctx(&format!("~/{}", v.trim_start_matches("./")), ctx)
+            {
+                push_unique_hit(&mut hits, prot(word.assembled.clone()));
+            }
         }
     }
     if !ro && !word.is_cmd_pos && has_inner_shell_delims(&word.assembled) {

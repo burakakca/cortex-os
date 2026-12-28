@@ -1,5 +1,5 @@
-//! Host-language inline-script verification and `ADR-0020` read-only workspace path confinement
-//! for verified `ReadOnlySafe` `cortex` CLI invocations (`ADR-0022` §2.2 & §2.4).
+//! `ADR-0020` / `ADR-0022` read-only workspace path confinement for verified `ReadOnlySafe`
+//! `cortex` CLI invocations in direct shell commands.
 
 #![forbid(unsafe_code)]
 
@@ -9,219 +9,12 @@ use super::cortex_cli_policy::{
     word_has_dynamic_cortex_expansion,
 };
 use super::cortex_cli_policy_table::is_cli_flag;
-use super::governance_bypass_rules::{GovBypassHit, mutating_cortex_hit};
 use super::protected_targets::{ScanIntent, ShellTargetHit};
 use super::shell_cwd::{ShellCwdState, SingleHit, check_single};
 use super::shell_lexer::{ParsedShell, ShellWord};
 use crate::harnesses::path_namei::resolve_kernel_abs_preserving_tail;
-use crate::harnesses::path_policy::{PathContext, extract_ws_rel_segments_ctx, is_secret_segments};
+use crate::harnesses::path_policy::{PathContext, extract_ws_rel_segments_ctx};
 use cortex_core::grants::{eq_path_ci, strip_file_uri_prefix, strip_path_prefix_ci};
-
-fn is_inline_workspace_confined_rel_path(tok: &str) -> bool {
-    let trimmed = tok.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with(['/', '\\', '~', '$', '%'])
-        || trimmed.contains(['\\', '\0', '$', '`', '%', '*', '?', '[', '{'])
-        || trimmed.contains("://")
-        || trimmed.starts_with("file:")
-        || (trimmed.len() >= 2
-            && trimmed.as_bytes()[0].is_ascii_alphabetic()
-            && trimmed.as_bytes()[1] == b':')
-    {
-        return false;
-    }
-    let segs: Vec<&str> = trimmed
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    !segs.is_empty() && !segs.contains(&"..") && !is_secret_segments(&segs)
-}
-
-/// Verify that a quoted `'cortex'` argv tail in host-language code consists EXCLUSIVELY of static
-/// quoted string literals separated by `,`, `[`, `]`, `)`, and whitespace matching `expected_tail`
-/// 1-to-1 (rejecting bare variables like `status`/`p`, `(`, `{`, `+`, `*`, `.`, `%`, `f'...'`, `;`).
-fn inline_argv_tail_matches_strict_literals(after: &str, expected_tail: &[&str]) -> bool {
-    let bytes = after.as_bytes();
-    let (mut i, mut lits) = (0usize, Vec::with_capacity(expected_tail.len()));
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b')' => i += 1,
-            q @ (b'\'' | b'"') => {
-                let start = i + 1;
-                i = start;
-                while i < bytes.len() && bytes[i] != q {
-                    if matches!(bytes[i], b'\\' | b'$' | b'`' | b'{' | b'(') {
-                        return false;
-                    }
-                    i += 1;
-                }
-                if i >= bytes.len() {
-                    return false;
-                }
-                lits.push(&after[start..i]);
-                i += 1;
-            }
-            _ => return false,
-        }
-    }
-    lits.len() == expected_tail.len() && lits.iter().zip(expected_tail.iter()).all(|(a, b)| a == b)
-}
-
-fn verify_inline_cortex_raw_context(raw: &str, tok: &str, tail: &[&str]) -> bool {
-    let raw_low = raw.to_ascii_lowercase();
-    for bad in [
-        "chdir",
-        "cwd",
-        "environ",
-        "putenv",
-        "setenv",
-        "process.env",
-        "lambda",
-        "function",
-        "=>",
-        "getattr",
-        "setattr",
-        "importlib",
-        "eval(",
-        "exec(",
-        "compile(",
-        "def ",
-        "def\t",
-        "def\n",
-    ] {
-        if raw_low.contains(bad) {
-            return false;
-        }
-    }
-    let tok_low = tok.to_ascii_lowercase();
-    let Some(pos) = raw_low.find(&tok_low) else {
-        return false;
-    };
-    let end = pos + tok_low.len();
-    let prev = pos
-        .checked_sub(1)
-        .and_then(|p| raw.as_bytes().get(p))
-        .copied();
-    let next = raw.as_bytes().get(end).copied();
-    if let Some(q @ (b'\'' | b'"')) = prev {
-        // Reject f-strings / template prefixes (`f'...'`, `rf'...'`, `fr'...'`).
-        let mut prefix_idx = pos - 1;
-        while prefix_idx > 0 && raw.as_bytes()[prefix_idx - 1].is_ascii_alphabetic() {
-            prefix_idx -= 1;
-            if matches!(raw.as_bytes()[prefix_idx], b'f' | b'F') {
-                return false;
-            }
-        }
-        if next == Some(q) {
-            return inline_argv_tail_matches_strict_literals(&raw[end + 1..], tail);
-        }
-        if next.is_some_and(|b| b.is_ascii_whitespace()) {
-            let rest = &raw[end..];
-            let Some(close_rel) = rest.bytes().position(|b| b == q) else {
-                return false;
-            };
-            let inside = &rest[..close_rel];
-            let after_close = &rest[close_rel + 1..];
-            if inside.contains(['\\', '$', '`', '(', '{', ';', '|', '&', '<', '>']) {
-                return false;
-            }
-            return after_close
-                .bytes()
-                .all(|b| b.is_ascii_whitespace() || b == b')');
-        }
-        return false;
-    }
-    // Unquoted `cortex` (e.g. heredoc / herestring / piped raw shell text).
-    if raw[..pos].contains(['(', ')']) {
-        return false;
-    }
-    !raw[end..].contains(['(', '{', ';', '+', '<', '>', '$', '`', '|', '&'])
-}
-
-/// Validate a non-file-API `cortex` occurrence inside host-language inline code or nested scripts
-/// (`force_interp == true`). Fails closed on empty/truncated tails, host expression delimiters,
-/// unquoted host variables, context mutation, and out-of-workspace/secret operands.
-pub(super) fn check_cortex_inline_subtokens(
-    subtokens: &[(String, bool)],
-    idx: usize,
-    raw_code_opt: Option<&str>,
-) -> Option<GovBypassHit> {
-    let tail: Vec<&str> = subtokens[idx + 1..]
-        .iter()
-        .take_while(|(_, next_is_cmd)| !*next_is_cmd)
-        .map(|(t, _)| t.as_str())
-        .collect();
-    if tail.is_empty()
-        || idx + 1 + tail.len() < subtokens.len()
-        || subtokens
-            .iter()
-            .filter(|(t, _)| matches!(cmd_base_lower(t).as_str(), "cortex" | "cortex.exe"))
-            .count()
-            > 1
-        || subtokens[..idx]
-            .iter()
-            .any(|(t, is_cmd)| *is_cmd && matches!(cmd_base_lower(t).as_str(), "cd" | "pushd"))
-    {
-        return Some(mutating_cortex_hit("inline-script"));
-    }
-    if let Some(raw) = raw_code_opt
-        && !verify_inline_cortex_raw_context(raw, &subtokens[idx].0, &tail)
-    {
-        return Some(mutating_cortex_hit("inline-script"));
-    }
-    let (workspace_confined, pos_token_idx) = match classify_cortex_cli_tokens(&tail) {
-        CortexCliClass::ReadOnlySafe {
-            workspace_confined,
-            pos_token_idx,
-        } => (workspace_confined, pos_token_idx),
-        CortexCliClass::MutatingForbidden(label) | CortexCliClass::UnknownOrAmbiguous(label) => {
-            return Some(mutating_cortex_hit(&label));
-        }
-    };
-    if workspace_confined
-        && let Some(pi) = pos_token_idx
-        && !is_inline_workspace_confined_rel_path(tail[pi])
-    {
-        return Some(mutating_cortex_hit(&format!("{} ({})", tail[0], tail[pi])));
-    }
-    let is_critic_cmd = tail
-        .iter()
-        .find(|t| !is_cli_flag(t))
-        .is_some_and(|t| *t == "critic");
-    if is_critic_cmd {
-        for (j, &t) in tail.iter().enumerate() {
-            if let Some(val) = t
-                .strip_prefix("--files=")
-                .or_else(|| (t == "--files").then(|| tail.get(j + 1).copied()).flatten())
-            {
-                if val.split(',').any(|item| {
-                    !item.trim().is_empty() && !is_inline_workspace_confined_rel_path(item)
-                }) {
-                    return Some(mutating_cortex_hit("critic --files"));
-                }
-            } else if let Some(val) = t
-                .strip_prefix("--diff=")
-                .or_else(|| (t == "--diff").then(|| tail.get(j + 1).copied()).flatten())
-            {
-                if !is_inline_workspace_confined_rel_path(val) {
-                    return Some(mutating_cortex_hit("critic --diff"));
-                }
-            } else if let Some(val) = t.strip_prefix("--candidates-json=").or_else(|| {
-                (t == "--candidates-json")
-                    .then(|| tail.get(j + 1).copied())
-                    .flatten()
-            }) {
-                let trimmed = val.trim();
-                if !trimmed.starts_with(['[', '{'])
-                    && !is_inline_workspace_confined_rel_path(trimmed)
-                {
-                    return Some(mutating_cortex_hit("critic --candidates-json"));
-                }
-            }
-        }
-    }
-    None
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CortexArgCheck {
@@ -240,16 +33,8 @@ pub(super) struct CortexRoScanMode {
 }
 
 impl CortexRoScanMode {
-    pub(super) fn is_ro_operand(
-        &self,
-        word_idx: usize,
-        eff_cwd: &ShellCwdState,
-        eval_tainted: bool,
-    ) -> bool {
-        word_idx > self.cortex_word_idx
-            && !eval_tainted
-            && !eff_cwd.cwd_home
-            && !eff_cwd.cwd_tainted
+    pub(super) fn is_ro_operand(&self, word_idx: usize, eff_cwd: &ShellCwdState) -> bool {
+        word_idx > self.cortex_word_idx && !eff_cwd.cwd_home && !eff_cwd.cwd_tainted
     }
 }
 
@@ -263,10 +48,15 @@ pub(super) fn classify_cortex_cmd_for_scan(
         return None;
     }
     let cortex_word_idx = find_unwrapped_cmd_word_idx(&parsed.words, cmd_idx)
-        .and_then(|(gi, _)| (cmd_base_lower(&parsed.words[gi].assembled) == "cortex").then_some(gi))
+        .and_then(|(gi, _)| {
+            matches!(cmd_base_lower(&parsed.words[gi].assembled).as_str(), "cortex" | "cortex.exe")
+                .then_some(gi)
+        })
         .or_else(|| {
             parsed.words.iter().position(|w| {
-                w.cmd_idx == cmd_idx && w.is_cmd_pos && cmd_base_lower(&w.assembled) == "cortex"
+                w.cmd_idx == cmd_idx
+                    && w.is_cmd_pos
+                    && matches!(cmd_base_lower(&w.assembled).as_str(), "cortex" | "cortex.exe")
             })
         })?;
     if word_has_dynamic_cortex_expansion(&parsed.words[cortex_word_idx])

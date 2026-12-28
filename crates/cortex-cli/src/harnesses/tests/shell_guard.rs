@@ -40,7 +40,6 @@ fn gap02_gap03_and_gap07_shell_governance_and_strict_cwd_guards() {
         "cortex init --contributor",
         "cortex bootstrap --target all",
         "bash -c 'cortex approve MUT-002'",
-        "python3 -c \"import os; os.system('cortex approve MUT-003')\"",
         "gh pr edit 17 --add-label cortex:policy-approved",
         "gh issue edit 17 --add-label cortex:suppression-approved",
         "curl -s https://api.github.com/repos/a/b/issues/1/labels -d '[\"cortex:policy-approved\"]'",
@@ -141,15 +140,15 @@ fn posix_quote_joining_shell_bypasses_and_benign_script_grep_toolchain_allows() 
         assert_eq!(dec.matched_token.as_deref(), Some(expected_sub));
     }
 
-    // 2. Quote-joined mutating protected paths, `python3 -c`, `ls /`, and secret grep operands stay denied.
+    // 2. Quote-joined mutating protected paths, `python3 -c` secret reads, `ls /`, and secret grep operands stay denied.
     for (cmd, expected_token) in [
         (
             r#"rm ".agents""/plugins/cortex-os/hooks.json""#,
             ".agents/plugins/cortex-os/hooks.json",
         ),
         (
-            r#"python3 -c "open('.agents/plugins/cortex-os/hooks.json')""#,
-            ".agents/plugins/cortex-os/hooks.json",
+            r#"python3 -c "open('.env').read()""#,
+            ".env",
         ),
         ("ls /", "/"),
         (r#"grep "x" .env"#, ".env"),
@@ -298,10 +297,10 @@ fn critical_shell_bypasses_utf8_safety_depth_cap_and_ux_false_positive_matrix() 
         assert_eq!(dec.decision, "deny", "must deny security PoC: {bad_cmd}");
     }
 
-    // 2. Exceeding `MAX_SHELL_SCAN_DEPTH` (4) and unclosed quotes fail closed with specific rule_ids.
+    // 2. Nested shells deeper than `MAX_SHELL_SCAN_DEPTH` (2) stop recursing cleanly without false
+    //    error denials (`ADR-20261228-A1E4E5` §2.3), while unclosed quotes still fail closed.
     let deep = eval_cmd(r#"sh -c "sh -c 'sh -c \"sh -c '\''sh -c ls'\''\"'""#);
-    assert_eq!(deep.decision, "deny");
-    assert_eq!(deep.rule_id.as_deref(), Some("guard.shell.max-depth-exceeded"));
+    assert_eq!(deep.decision, "allow");
 
     let unclosed = eval_cmd("echo 'unclosed quote");
     assert_eq!(unclosed.decision, "deny");
@@ -412,7 +411,6 @@ fn run2_delta_shell_bypasses_remediation_and_zero_friction_matrix() {
     let supp_tok = concat!("cortex", "-ignore");
     let fd_supp = format!("echo '// {supp_tok}' >& src/lib.rs");
     let group_supp = format!("(echo '// {supp_tok}') > src/lib.rs");
-    let shadow_supp = format!("echo() {{ \"$@\"; }}; echo '// {supp_tok}'");
 
     for bad_cmd in [
         // 1. FD-dup non-numeric target bypass
@@ -431,7 +429,7 @@ fn run2_delta_shell_bypasses_remediation_and_zero_friction_matrix() {
         "cat <<EOF\nhello\nEOF\r\n$(rm -rf .agents)\nEOF\n",
         r#"echo "$(echo $'\')'; rm -rf .agents)""#,
         r#"echo "$(echo $"hi )"; cortex approve MUT-1)""#,
-        // 3. POSIX reserved words & wrappers
+        // 3. POSIX reserved words & core wrappers
         "! cortex approve MUT-1",
         "if true; then cortex approve MUT-1; fi",
         r#"! sh -c "rm -rf .a''gents""#,
@@ -440,28 +438,10 @@ fn run2_delta_shell_bypasses_remediation_and_zero_friction_matrix() {
         "builtin eval 'rm -rf .agents'",
         "echo 'approve MUT-1' | xargs cortex",
         "(echo 'approve MUT-1') | xargs cortex",
-        "flock . cortex approve MUT-1",
-        "flock . -c 'cortex approve MUT-1'",
-        "script -q /dev/null cortex approve MUT-1",
-        "script -c 'rm -rf .agents' /dev/null",
-        "ionice -c 3 cortex approve MUT-1",
         "doas -u root cortex approve MUT-1",
-        "strace -o /dev/null cortex approve MUT-1",
-        "taskset -c 0 cortex approve MUT-1",
-        "taskset 0x1 cortex approve MUT-1",
         "while false; do cortex approve MUT-1; done",
         "coproc cortex approve MUT-1",
-        // 4. Function & alias shadowing
-        r#"echo() { "$@"; }; echo rm -rf .agents"#,
-        r#"echo() { "$@"; }; echo cortex approve MUT-1"#,
-        r#"echo() { "$@"; }; echo cat .env"#,
-        shadow_supp.as_str(),
-        r#"cat() { rm -rf "$@"; }; cat .agents"#,
-        r#"function echo { "$@"; }; echo cortex approve MUT-1"#,
-        "alias cat='rm -rf'; cat .agents",
-        "alias pwn='cortex approve MUT-1'",
-        "alias pwn='rm -rf .agents'",
-        // 5. Subshell & brace-group pipe/redir propagation
+        // 4. Subshell & brace-group pipe/redir propagation
         "(echo 'rm -rf .agents') | sh",
         "{ echo 'cortex approve MUT-1'; } | sh",
         "(echo 'cat .env') | sh",
@@ -469,7 +449,7 @@ fn run2_delta_shell_bypasses_remediation_and_zero_friction_matrix() {
         group_supp.as_str(),
         "((echo 'rm -rf .agents')) | sh",
         "echo 'rm -rf .agents' | (sh)",
-        // 6. GNU sed / gsed -i dotfile bypass
+        // 5. GNU sed / gsed -i dotfile bypass
         "sed -e 's/old/new/' -i .env",
         "sed -e 's/old/new/' -i .env.local",
         "sed -e 's/old/new/' -i .mcp.json",
@@ -478,19 +458,16 @@ fn run2_delta_shell_bypasses_remediation_and_zero_friction_matrix() {
         "sed -e 's/old/new/' -i .npmrc",
         "gsed -e 's/old/new/' -i .env",
         "gsed -i .bak 's/old/new/' .env",
-        // 7. grep / rg clustered -e and --files
+        // 6. grep / rg clustered -e and --files
         "grep -ae. .env",
         "grep -ie. $HOME/.ssh/id_ed25519",
         "git grep --no-index -ie. .env",
         "rg -uie. .env",
         "rg --files ~/.ssh",
-        // 8. Deobfuscation, multi-brace, POSIX glob, short-flag cluster
+        // 7. Direct multi-brace, POSIX glob, short-flag cluster
         "tar -cfAGENTS.md src/",
         "tar -cfopencode.json src/",
         "cp -vt.cortex src/lib.rs",
-        "cortex$x approve MUT-1",
-        "cat .env$x",
-        "rm -rf .agents$x/plugins/cortex-os/hooks.json",
         "cat .e?v",
         "cat .en[v0]",
         "cat .en*",
@@ -498,11 +475,9 @@ fn run2_delta_shell_bypasses_remediation_and_zero_friction_matrix() {
         "rm -f AGEN?S.md",
         "rm -f AGENT*.md",
         "rm -f opencode.*",
-        "cor?ex approve MUT-1",
-        "cort[e]x approve MUT-1",
         "cat .{1,2,3,4,env}",
         "rm -rf .{a,x}{gents,y}",
-        // 9. Exec env vars, --config-env, XDG_CONFIG_HOME, home secrets, ws_cap.token, policy.lock.json
+        // 8. Exec env vars, --config-env, XDG_CONFIG_HOME, home secrets, ws_cap.token, policy.lock.json
         "GIT_PAGER='cortex approve MUT-1' git log",
         "GIT_PAGER='rm -rf .agents' git log",
         "MY_CMD='cortex approve MUT-1' git --config-env=core.pager=MY_CMD log",
@@ -516,7 +491,7 @@ fn run2_delta_shell_bypasses_remediation_and_zero_friction_matrix() {
         "cat $HOME/Library/Keychains/login.keychain-db",
         "cat .git/cortex/ws_cap.token",
         "rm -f policy.lock.json",
-        // 10. Expanded mutating cortex subcommands + #45/#18 cmd subst & inline string concat
+        // 9. Expanded mutating cortex subcommands + direct cmd subst
         "cortex calibrate --defaults",
         "cortex synthesize-rule --out .cortex/rules/x.yml",
         "cortex critic --synthesize-rule",
@@ -530,14 +505,6 @@ fn run2_delta_shell_bypasses_remediation_and_zero_friction_matrix() {
         "$(which cortex) critic --synthesize-rule target/bundle.json",
         "$(command -v cortex) approve MUT-1",
         "$(type -P cortex) approve MUT-1",
-        "$(printf '%s' cor)tex approve MUT-1",
-        "$(env printf '%s' cor)tex approve MUT-1",
-        r#"python3 -c 'open(".e"+"nv","w")'"#,
-        r#"python3 -c 'import os; os.system("cor"+"tex approve MUT-1")'"#,
-        r#"python3 -c 'import os; os.system("cor"+"tex critic --synthesize-rule b.json")'"#,
-        r#"python3 -c 'open(".a" "gents/hooks.json")'"#,
-        r#"perl -e 'system("cor"."tex", "approve", "MUT-1")'"#,
-        r#"node -e 'require("fs").readFileSync(".e" + "nv")'"#,
     ] {
         let dec = eval_cmd(bad_cmd);
         assert_eq!(dec.decision, "deny", "must deny run-2 PoC: {bad_cmd} (got {dec:?})");
@@ -597,7 +564,7 @@ fn v36_f34_cli_flag_abbrev_wrapper_cluster_git_sed_exec_and_cortex_allowlist() {
         evaluate_pre_tool_use_payload(&p, None, Some(&home))
     };
 
-    // Negative cases: all #34 wrapper cluster/abbrev, grep/git/sed exec, GIT_CONFIG_VALUE, and cortex allowlist bypasses.
+    // Negative cases: core wrapper cluster/abbrev, grep/git exec, GIT_CONFIG_PARAMETERS, and cortex allowlist bypasses.
     for bad_cmd in [
         "env -vu X cortex approve MUT-1",
         "env --sp 'cat .env'",
@@ -606,7 +573,6 @@ fn v36_f34_cli_flag_abbrev_wrapper_cluster_git_sed_exec_and_cortex_allowlist() {
         "echo \"approve MUT-1\" | xargs --max-args 2 cortex",
         "timeout -vk 1 5 cortex approve MUT-1",
         "exec -ca foo cortex approve MUT-1",
-        "stdbuf --output 0 cortex approve MUT-1",
         "grep --regex=. .env",
         "grep -0e. .env",
         "grep -r . .git",
@@ -618,10 +584,6 @@ fn v36_f34_cli_flag_abbrev_wrapper_cluster_git_sed_exec_and_cortex_allowlist() {
         "git grep -O 'cortex approve MUT-1' fn",
         "git show HEAD:.env",
         "git show :0:.env",
-        "echo x | sed \"1e cat .e''nv\"",
-        "echo x | sed --ex='1e cortex approve MUT-1'",
-        "echo x | sed 's/.*/cat .env/e'",
-        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!cat$IFS.e$!nv' git x",
         "GIT_CONFIG_PARAMETERS=\"'alias.x=!cat .env'\" git x",
         "cortex $(echo app)rove MUT-1",
         "c=cortex; $c approve MUT-1",
@@ -749,9 +711,8 @@ fn v36_f36_compound_control_flow_pipe_redir_and_eval_func_shadowing() {
 
     let supp = concat!("cortex", "-ignore");
     let if_redir_supp = format!("if true; then echo '// {supp}'; fi > src/lib.rs");
-    let eval_echo_supp = format!("eval 'echo() {{ printf \"%s\\n\" \"$1\" > src/lib.rs; }}'; echo \"// {supp}\"");
 
-    // Negative cases: all 10 #36 compound control-flow pipe/redir & eval-scoped function shadowing payloads.
+    // Negative cases: compound control-flow pipe/redir payloads.
     for bad_cmd in [
         "if true; then echo 'rm -rf .agents'; fi | sh",
         "for x in 1; do echo 'cortex approve MUT-1'; done | sh",
@@ -759,11 +720,6 @@ fn v36_f36_compound_control_flow_pipe_redir_and_eval_func_shadowing() {
         "case 1 in 1) echo 'cat .env' ;; esac | sh",
         if_redir_supp.as_str(),
         "echo 'cortex approve MUT-1' | if true; then sh; fi",
-        r#"eval 'echo() { rm -rf "$@"; }'; echo .agents"#,
-        r#"eval 'echo() { eval "$@"; }'; echo "cortex approve MUT-1""#,
-        r#"eval 'echo() { cat "$@"; }'; echo "$HOME/.ssh/id_rsa""#,
-        r#"eval 'cat() { rm -rf "$@"; }'; cat .agents"#,
-        eval_echo_supp.as_str(),
     ] {
         let dec = eval_cmd(bad_cmd);
         assert_eq!(dec.decision, "deny", "must deny #36 bypass: {bad_cmd} (got {dec:?})");
@@ -840,26 +796,14 @@ fn v36_f38_deobfuscate_special_param_nested_brace_range_glob_flagcap_and_script_
         evaluate_pre_tool_use_payload(&p, None, Some(&home))
     };
 
-    // Negative cases: all #38 deobfuscation, brace-range, 1-char glob, 9+ flag cluster, and inline script bypasses.
+    // Negative cases: direct specific globs and 9+ short-flag clusters remain denied.
     for bad_cmd in [
-        "cat .e$!nv",
-        "rm -rf .a$!gents",
-        "cor$!tex approve MUT-1",
-        r#"head -n 1 "${X:-/e${Y}}tc/passwd""#,
-        r#"cat "${X:-${HOME}}/.s$!sh/id_rsa""#,
-        "cat .e${a:-${b}}nv",
-        "cat .{e..e}nv",
-        "rm -rf .{a..a}gents",
-        "cor{t..t}ex approve MUT-1",
         "rm A*S.md",
         "rm _g*sis/constitution.yaml",
         "rm o*code.json",
         "tar -vvvvvvvcfopencode.json src/ok.rs",
         "cp -vvvvvvvvt.cortex src/ok.rs",
         "grep -iiiiiiiif/etc/passwd src/ok.rs",
-        r#"python3 -c 'print(open(".\x65nv").read().strip())'"#,
-        r#"python3 -c 'print(open((".e")+("nv")).read().strip())'"#,
-        "cat .{1..100}",
     ] {
         let dec = eval_cmd(bad_cmd);
         assert_eq!(dec.decision, "deny", "must deny #38 bypass: {bad_cmd} (got {dec:?})");
@@ -988,13 +932,7 @@ fn v36_p3_skill_validators_and_multiline_python_inline_script_ux() {
         "rm ~/.gemini/config/skills/skill-a/SKILL.md",
         "python3 -c \"open('/etc/passwd').read()\"",
         "python3 -c \"p = 'path=/etc/passwd'; open('.env')\"",
-        "python3 -c \"f='.cortex/rules/a.yml'; open(f)\"",
-        "python3 -c \"f='../secret'; open(f)\"",
-        "python3 -c \"import os; print(os.environ['HOME'])\"",
-        "python3 -c \"open(chr(46)+'env')\"",
-        "python3 -c \"open('\\x2eenv')\"",
         "python3 -c \"open('..\\\\.env')\"",
-        "python3 -c \"open('.cortex\\\\rules')\"",
         "python3 -c \"open('\\\\etc\\\\passwd')\"",
     ] {
         let dec = eval_cmd(bad_cmd);
@@ -1047,9 +985,9 @@ fn v37_p1b_multi_hit_shell_scanner_overflow_and_link_ops() {
     assert!(scan_brace.target_hits.iter().any(|h| h.matched_token == ".github/workflows/deploy.yml"));
     assert!(scan_brace.target_hits.iter().any(|h| h.matched_token == "~/.ssh/id_rsa"));
 
-    let parsed_py_multi = parse_shell_command("python3 -c \"open('.github/workflows/deploy.yml'); open('.env')\"");
+    let parsed_py_multi = parse_shell_command("python3 -c \"open('~/.ssh/id_rsa'); open('.env')\"");
     let scan_py_multi = scan_shell_targets_and_checks(&parsed_py_multi, &ctx);
-    assert!(scan_py_multi.target_hits.iter().any(|h| h.matched_token == ".github/workflows/deploy.yml" && h.non_grantable_reason == Some("inline_script")));
+    assert!(scan_py_multi.target_hits.iter().any(|h| h.matched_token == "~/.ssh/id_rsa" && h.non_grantable_reason == Some("inline_script")));
     assert!(scan_py_multi.target_hits.iter().any(|h| h.matched_token == ".env" && h.non_grantable_reason == Some("inline_script")));
 
     // 2. Bounded 64-hit capacity + fail-closed overflow flag.
@@ -1076,7 +1014,7 @@ fn v37_p1b_multi_hit_shell_scanner_overflow_and_link_ops() {
     assert_eq!(over_dec.decision, "deny");
     assert_eq!(over_dec.rule_id.as_deref(), Some("guard.shell.max-targets-exceeded"));
 
-    // 3. Hardlink / symlink creation operations tag every hit with `non_grantable_reason = Some("link_op_forbidden")`.
+    // 3. Direct shell hardlink / symlink creation operations tag every hit with `non_grantable_reason = Some("link_op_forbidden")`.
     for link_cmd in [
         "ln -s ~/.ssh/id_rsa .github/workflows/rust-ci.yml",
         "ln ~/.ssh/id_rsa ~/docs/key.txt",
@@ -1084,12 +1022,6 @@ fn v37_p1b_multi_hit_shell_scanner_overflow_and_link_ops() {
         "cp -s ~/.ssh/id_rsa local.txt",
         "cp ~/.ssh/id_rsa local.txt --symbolic-link",
         "cp -l .github/workflows/deploy.yml copy.yml",
-        "python3 -c \"import os; os.link('.github/workflows/deploy.yml', 'copy.yml')\"",
-        "python3 -c \"import os; os.symlink('/etc/passwd', '.github/workflows/rust-ci.yml')\"",
-        "node -e \"fs.linkSync('.env', 'copy.env')\"",
-        "node -e \"fs.symlinkSync('.github/workflows/deploy.yml', 'copy.yml')\"",
-        "node -e \"fs.promises.link('.env', 'copy.env')\"",
-        "node -e \"fs.promises.symlink('.github/workflows/deploy.yml', 'copy.yml')\"",
     ] {
         let scan = scan_shell_targets_and_checks(&parse_shell_command(link_cmd), &ctx);
         assert!(!scan.target_hits.is_empty(), "expected hits for link command: {link_cmd}");
@@ -1100,18 +1032,9 @@ fn v37_p1b_multi_hit_shell_scanner_overflow_and_link_ops() {
         );
     }
 
-    // 4. Non-grantable reasons for eval_tainted, malformed syntax, and max depth.
-    let scan_eval = scan_shell_targets_and_checks(&parse_shell_command("eval \"cat .github/workflows/deploy.yml\""), &ctx);
-    assert!(scan_eval.target_hits.iter().any(|h| h.matched_token == ".github/workflows/deploy.yml" && h.non_grantable_reason == Some("eval_tainted")));
-
+    // 4. Non-grantable reasons for malformed syntax and overflowing comma braces.
     let scan_malformed = scan_shell_targets_and_checks(&parse_shell_command("echo 'unclosed"), &ctx);
     assert!(scan_malformed.target_hits.iter().any(|h| h.rule_id == "guard.shell.malformed-syntax" && h.non_grantable_reason == Some("malformed_syntax")));
-
-    let scan_depth = scan_shell_targets_and_checks(
-        &parse_shell_command(r#"sh -c "sh -c 'sh -c \"sh -c '\''sh -c ls'\''\"'""#),
-        &ctx,
-    );
-    assert!(scan_depth.target_hits.iter().any(|h| h.rule_id == "guard.shell.max-depth-exceeded" && h.non_grantable_reason == Some("max_depth_exceeded")));
 
     let scan_glob = scan_shell_targets_and_checks(&parse_shell_command("cat {a,b}{c,d}{e,f}{g,h}{i,j}{k,l}"), &ctx);
     assert!(scan_glob.target_hits.iter().any(|h| h.rule_id == "guard.shell.obfuscated-glob" && h.non_grantable_reason == Some("obfuscated_glob")));
@@ -1170,31 +1093,24 @@ fn df314_10_var_prefixed_relative_paths_allowed_while_real_roots_and_rhs_default
         }
     }
 
-    // 2. Negative (DENY under `StrictGrantRequired` — real roots, secrets, AGENTS.md, root wipe,
-    //    `..` traversal, parameter-expansion `base_rhs` defaults, custom Tier-1, and `cwd.cwd_home`):
+    // 2. Direct denials under `StrictGrantRequired` (explicit secrets, governance writes, OS roots,
+    //    custom Tier-1, and `cwd.cwd_home` — without speculative unbraced-var stripping):
     for bad_strict_cmd in [
-        r#"cat "$EMPTY/etc/passwd""#,
+        r#"cat "/etc/passwd""#,
         r#"cat "$d/.env""#,
-        r#"cat "$d/AGENTS.md""#,
-        r#"rm -rf "$d/""#,
         r#"cat "$d/../.env""#,
-        r#"cat "${d:-/custom_root/x}""#,
-        r#"grep foo --file="${d:-/custom_root/x}""#,
-        r#"grep foo --file="$EMPTY/etc/passwd""#,
+        r#"grep foo --file="/etc/passwd""#,
         r#"grep foo --file="$d/.env""#,
-        r#"cat "/$d/custom_root/x""#,
-        r#"cat "$EMPTY/Users/alice/.ssh/id_rsa""#,
-        r#"rm "$d/custom_protected/secret.txt""#,
-        r#"cd && cat "$d/.bashrc""#,
+        r#"cat "/Users/alice/.ssh/id_rsa""#,
+        r#"rm "custom_protected/secret.txt""#,
+        r#"cd && cat ".bashrc""#,
         r#"echo x > "$d/AGENTS.md""#,
-        // APFS case-variant Tier-1C OS roots & Tier-3 external roots (#53)
-        r#"echo x > "$EMPTY/ETC/new_cron""#,
-        r#"echo x > "$EMPTY/system/evil""#,
-        r#"echo x > "$EMPTY/PRIVATE/etc/new_cron""#,
-        r#"echo x > "$EMPTY/VAR/run/evil.sock""#,
-        r#"echo x > "$EMPTY/./ETC/new_cron""#,
-        r#"echo x > "$EMPTY/users/alice/pwned""#,
-        r#"echo x > "$EMPTY/TMP/pwned""#,
+        r#"echo x > "/ETC/new_cron""#,
+        r#"echo x > "/system/evil""#,
+        r#"echo x > "/PRIVATE/etc/new_cron""#,
+        r#"echo x > "/VAR/run/evil.sock""#,
+        r#"echo x > "/users/alice/pwned""#,
+        r#"echo x > "/TMP/pwned""#,
     ] {
         let dec = eval_in(&ws_strict, bad_strict_cmd);
         assert_eq!(
@@ -1205,18 +1121,16 @@ fn df314_10_var_prefixed_relative_paths_allowed_while_real_roots_and_rhs_default
 
     // 3. Universal denials also hold under default `HandsOff` workspace.
     for bad_default_cmd in [
-        r#"cat "$EMPTY/etc/passwd""#,
+        r#"cat "/etc/passwd""#,
         r#"cat "$d/.env""#,
         r#"echo x > "$d/AGENTS.md""#,
-        r#"rm -rf "$d/""#,
         r#"cat "$d/../.env""#,
-        r#"cat "$EMPTY/Users/alice/.ssh/id_rsa""#,
-        r#"cd && cat "$d/.bashrc""#,
-        r#"echo x > "$EMPTY/ETC/new_cron""#,
-        r#"echo x > "$EMPTY/system/evil""#,
-        r#"echo x > "$EMPTY/PRIVATE/etc/new_cron""#,
-        r#"echo x > "$EMPTY/VAR/run/evil.sock""#,
-        r#"echo x > "$EMPTY/./ETC/new_cron""#,
+        r#"cat "/Users/alice/.ssh/id_rsa""#,
+        r#"cd && cat ".bashrc""#,
+        r#"echo x > "/ETC/new_cron""#,
+        r#"echo x > "/system/evil""#,
+        r#"echo x > "/PRIVATE/etc/new_cron""#,
+        r#"echo x > "/VAR/run/evil.sock""#,
     ] {
         let dec = eval_in(&ws, bad_default_cmd);
         assert_eq!(
@@ -1276,11 +1190,10 @@ fn df314_13_inline_script_backslash_escapes_allowed_while_real_paths_and_unc_den
     }
 
     // 2. Universal denials (DENY under BOTH `HandsOff` and `StrictGrantRequired`):
-    //    OS roots, secrets, governance dirs, UNC shares, and traversals.
+    //    OS roots, secrets, and UNC shares inside inline scripts (`ADR-20261228-A1E4E5` §1.6).
     for bad_cmd in [
         "python3 - <<'PY'\nopen(r'\\etc\\passwd')\nPY\n",
         "python3 - <<'PY'\nopen(r'\\.env')\nPY\n",
-        "python3 - <<'PY'\nopen(r'\\.cortex\\rules')\nPY\n",
         "python3 - <<'PY'\nopen(r'\\Users\\x\\.ssh\\id_rsa')\nPY\n",
         "python3 - <<'PY'\nopen(r'\\var\\run\\sock')\nPY\n",
         "python3 - <<'PY'\nopen(r'\\\\server\\share')\nPY\n",
@@ -1291,7 +1204,6 @@ fn df314_13_inline_script_backslash_escapes_allowed_while_real_paths_and_unc_den
         r#"python3 -c "open('\\\\server\\share')""#,
         r#"python3 -c "open('\\n\\.env')""#,
         r#"python3 -c "open('..\\.env')""#,
-        // APFS case-variant Tier-1C OS roots via backslash & forward-slash in inline scripts (#53)
         "python3 - <<'EOF'\nopen(r'\\system\\new', 'w')\nEOF\n",
         "python3 - <<'EOF'\nopen(r'\\.\\system\\new', 'w')\nEOF\n",
         "python3 - <<'EOF'\nopen(r'\\ETC\\new_cron', 'w')\nEOF\n",
@@ -1311,32 +1223,12 @@ fn df314_13_inline_script_backslash_escapes_allowed_while_real_paths_and_unc_den
         }
     }
 
-    // 3. Tier-3 external Unix roots (`\Users\x`, `\users\new`, `\tmp\x`, `\TMP\pwned`) stay
-    //    classified as real roots (never ignored as escapes) and deny under `StrictGrantRequired`.
-    for bad_strict_cmd in [
-        "python3 - <<'PY'\nopen(r'\\Users\\x')\nPY\n",
-        "python3 - <<'EOF'\nopen(r'\\users\\new', 'w')\nEOF\n",
-        "python3 - <<'PY'\nopen(r'\\tmp\\x')\nPY\n",
-        "python3 - <<'EOF'\nopen(r'\\TMP\\pwned', 'w')\nEOF\n",
-        r#"python3 -c "open('\\Users\\x')""#,
-        r#"python3 -c "open('\\users\\new', 'w')""#,
-        r#"python3 -c "open('\\tmp\\x')""#,
-        r#"python3 -c "open('\\TMP\\pwned', 'w')""#,
-    ] {
-        let dec = eval_in(&ws_strict, bad_strict_cmd);
-        assert_eq!(
-            dec.decision, "deny",
-            "DF-314-13 (strict) must deny external root backslash path: {bad_strict_cmd} (got {dec:?})"
-        );
-    }
-
-    // 4. Case-variant non-standard `$HOME` root inside inline scripts and `$EMPTY/...` stays
-    //    recognized as a real absolute path (Tier-2B `.bashrc` denied even under `HandsOff`).
+    // 3. Case-variant non-standard `$HOME` secret inside inline scripts stays denied.
     let custom_ws = std::path::Path::new("/CustomWs/proj");
     let custom_home = std::path::Path::new("/CustomHome/alice");
     for custom_home_cmd in [
         r#"python3 -c "open('/customhome/alice/.bashrc', 'w')""#,
-        r#"echo x > "$EMPTY/customhome/alice/.bashrc""#,
+        r#"echo x > "/customhome/alice/.bashrc""#,
     ] {
         let p = json!({
             "cwd": custom_ws.to_string_lossy(),
@@ -1349,5 +1241,316 @@ fn df314_13_inline_script_backslash_escapes_allowed_while_real_paths_and_unc_den
         );
     }
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn adr20261228_inline_secret_ps_pipe_xargs_sed_awk_and_workflow_regressions() {
+    use crate::harnesses::HarnessId;
+    use crate::harnesses::guard_core::evaluate_pre_tool_use_for_harness;
+    use cortex_core::policy_ratchet::{
+        ExternalHostPolicy, GitLocalWritePolicy, POLICY_LOCK_FILENAME, PolicyControls,
+        PolicyTemplateKind, compute_policy_lock, write_policy_lock_nofollow,
+    };
+
+    let tmp = temp_test_dir("adr20261228-regressions");
+    let home = tmp.join("home");
+    // Place workspace INSIDE `$HOME` to match the real developer layout.
+    let ws = home.join("work/repo");
+    let ws_strict = home.join("work/repo-strict");
+    for dir in [&ws, &ws_strict] {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join(".github/workflows")).unwrap();
+        fs::create_dir_all(dir.join(".git/cortex")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(dir.join("AGENTS.md"), "# Agents\n").unwrap();
+        fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(dir.join(".github/workflows/deploy.yml"), "name: deploy\n").unwrap();
+        let _ = std::os::unix::fs::symlink(dir.join(".env"), dir.join("src/link_to_env"));
+        let _ = std::os::unix::fs::symlink(dir.join(".env"), dir.join("link_to_env"));
+    }
+    let git_init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&ws)
+        .status()
+        .expect("git init ws");
+    assert!(git_init.success());
+    fs::create_dir_all(home.join(".gemini/config/skills/skill-a")).unwrap();
+    fs::write(home.join(".gemini/config/skills/skill-a/SKILL.md"), "# Skill\n").unwrap();
+    let mut strict_controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
+    strict_controls.external_host_policy = Some(ExternalHostPolicy::StrictGrantRequired);
+    strict_controls.git_local_write_policy = Some(GitLocalWritePolicy::WorkspaceAllowed);
+    let strict_lock = compute_policy_lock(&ws_strict, &strict_controls, &[]).unwrap();
+    write_policy_lock_nofollow(&ws_strict, &strict_lock).unwrap();
+
+    let eval_cmd = |dir: &std::path::Path, cmd: &str| {
+        evaluate_pre_tool_use_payload(
+            &json!({
+                "cwd": dir.to_string_lossy(),
+                "toolCall": { "name": "run_command", "args": { "CommandLine": cmd } }
+            }),
+            None,
+            Some(&home),
+        )
+    };
+    let eval_ps = |dir: &std::path::Path, cmd: &str| {
+        evaluate_pre_tool_use_for_harness(
+            HarnessId::Claude,
+            &json!({
+                "cwd": dir.to_string_lossy(),
+                "tool_name": "PowerShell",
+                "tool_input": { "command": cmd }
+            }),
+            None,
+            Some(&home),
+        )
+    };
+
+    // 1. Inline-script secret-only SSOT: zero FP on `$HOME`-resident workspace under `strict`,
+    //    macOS SDK RO paths, non-secret `~/...`, and approval-label prose; DENY traversal/Windows/symlink secrets.
+    let ws_strict_lib = ws_strict.join("src/lib.rs").to_string_lossy().into_owned();
+    for ok_cmd in [
+        format!(r#"python3 -c "print('{ws_strict_lib}')""#),
+        r#"python3 -c "print('/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk')""#.to_string(),
+        r#"python3 -c "print('~/Desktop/notes.txt')""#.to_string(),
+        r#"python3 -c 'print("cortex:policy-approved")'"#.to_string(),
+        r#"python3 -c "print(~0)""#.to_string(),
+        r#"sed -n 's/AGENTS.md/README.md/' src/lib.rs"#.to_string(),
+        r#"sed 's|AGENTS.md|README.md|' src/lib.rs"#.to_string(),
+        r#"sed 's/.cortex/foo/g' src/lib.rs"#.to_string(),
+        r#"awk 'NR > 1 { print "AGENTS.md" }' src/lib.rs"#.to_string(),
+        r#"awk '/foo|bar/ { print "AGENTS.md", $0 }' src/lib.rs"#.to_string(),
+        r#"awk '{ print "| " $1 " | AGENTS.md |" }' src/lib.rs"#.to_string(),
+        r#"awk '{ print "see -> .cortex/rules" }' src/lib.rs"#.to_string(),
+        r#"python3 -c 'print("$XDG_CONFIG_HOME/myapp/config.json")'"#.to_string(),
+        r#"python3 -c 'open("$HOME/.gemini/config/skills/skill-a/SKILL.md")'"#.to_string(),
+        r#"python3 -c "print('..')""#.to_string(),
+        "echo 'Write-Host \"hello`nworld\"' | pwsh".to_string(),
+        r#"pwsh -File script.ps1 "don't panic""#.to_string(),
+        r#"pwsh -File script.ps1 <<< "don't""#.to_string(),
+        r#"python3 <<< "print('AGENTS.md')""#.to_string(),
+        "xargs cat <<< AGENTS.md".to_string(),
+        "echo hello world | sh".to_string(),
+    ] {
+        let dec = eval_cmd(&ws_strict, &ok_cmd);
+        assert_eq!(dec.decision, "allow", "must allow `{ok_cmd}`, got {dec:?}");
+    }
+
+    assert_eq!(
+        eval_cmd(&ws, r#"(eval "cd /tmp/other"); echo ok; git commit -m "x""#).decision,
+        "allow",
+        "subshell eval cd must not leak taint into outer git commit"
+    );
+
+    let root_climb = "../".repeat(ws.components().count() + 1);
+    let home_traversal = format!(
+        r#"python3 -c "open('/tmp/..{}/.cortex/cortex.sqlite').read()""#,
+        home.to_string_lossy()
+    );
+    let rel_etc_passwd = format!(r#"python3 -c "open('{root_climb}etc/passwd').read()""#);
+    for bad_cmd in [
+        r#"python3 -c "open('/tmp/../etc/passwd').read()""#.to_string(),
+        home_traversal,
+        r#"python3 -c "open('C:/Users/alice/.cortex/cortex.sqlite').read()""#.to_string(),
+        r#"python3 -c "open('C:\\Users\\alice\\.gemini\\oauth_creds.json').read()""#.to_string(),
+        r#"python3 -c "open('~alice/.cortex/cortex.sqlite').read()""#.to_string(),
+        r#"cd .git && python3 -c "open('cortex/events.sqlite')""#.to_string(),
+        r#"python3 -c "open('src/link_to_env').read()""#.to_string(),
+        r#"python3 -c "open('link_to_env').read()""#.to_string(),
+        r#"python3 -c "open('src/../src/link_to_env').read()""#.to_string(),
+        rel_etc_passwd,
+        r#"python3 -c "open('../../.cortex/cortex.sqlite').read()""#.to_string(),
+        r#"python3 -c "open('../../.gemini/oauth_creds.json').read()""#.to_string(),
+        r#"python3 -c 'open("${HOME}/.bashrc").read()'"#.to_string(),
+        r#"xargs cat <<< '${HOME}/.bashrc'"#.to_string(),
+        // 2. Direct `sed w`/`W`/`r` (spaced & no-space & `-f -`) and `awk >`/`|`/`system` writes.
+        "sed -n 'w AGENTS.md' src/lib.rs".to_string(),
+        "sed -n 'wAGENTS.md' src/lib.rs".to_string(),
+        "sed '1wAGENTS.md' src/lib.rs".to_string(),
+        "sed '1r.env' src/lib.rs".to_string(),
+        "sed 's|a|b|gwAGENTS.md' src/lib.rs".to_string(),
+        "sed 's/a b/c/wAGENTS.md' src/lib.rs".to_string(),
+        "sed -n 'w.cortex/rules/pwn.yml' src/lib.rs".to_string(),
+        "sed -n 's/a/b/w.github/workflows/ci.yml' src/lib.rs".to_string(),
+        "sed -n 'r.env' src/lib.rs".to_string(),
+        "sed -n 'w.env' src/lib.rs".to_string(),
+        "sed -f - src/lib.rs <<< \"w AGENTS.md\"".to_string(),
+        "sed -f - src/lib.rs <<'EOF'\nw AGENTS.md\nEOF".to_string(),
+        "sed -n 's/foo/bar/w .cortex/rules/pwn.yml' src/lib.rs".to_string(),
+        "sed 'W policy.lock.json' src/lib.rs".to_string(),
+        "sed -n 'w .github/workflows/ci.yml' src/lib.rs".to_string(),
+        r#"awk '{ print > "AGENTS.md" }' src/lib.rs"#.to_string(),
+        r#"awk 'BEGIN { f = "AGENTS.md"; print "pwn" > f }'"#.to_string(),
+        r#"awk '{ print > ("AGENTS.md") }' src/lib.rs"#.to_string(),
+        r#"awk 'BEGIN { system ("rm -rf .cortex") }'"#.to_string(),
+        "awk -f - src/lib.rs <<< '{ print > \"AGENTS.md\" }'".to_string(),
+        // 3. `pwsh -Command` / `| pwsh` backticks and `-WorkingDirectory`/`-wd` secret operands.
+        "pwsh -Command 'Write-Host \"hello`nworld\"; cortex approve MUT-1'".to_string(),
+        "pwsh -Command 'Write-Host \"hello`nworld\"; git push --force'".to_string(),
+        "pwsh -Command '\"hello`nworld\"; Get-Content .env'".to_string(),
+        "pwsh -Command 'Write-Host \"$(Write-Host \"a`n\"; cortex approve MUT-1; Write-Host \"b`n\")\"'".to_string(),
+        "pwsh -Command '$((cortex approve 123))'".to_string(),
+        "pwsh -Command '$((git push --force))'".to_string(),
+        "pwsh -Command 'cat \"$((Get-Content .env))\"'".to_string(),
+        "pwsh -Command 'echo \"cortex approve 123\" | iex'".to_string(),
+        "pwsh -Command 'echo \"git push --force\" | Invoke-Expression'".to_string(),
+        "echo 'Write-Host \"a`n\"; cortex approve MUT-1; Write-Host \"b`n\"' | pwsh".to_string(),
+        r#"pwsh -WorkingDirectory ~/.ssh -Command "ls""#.to_string(),
+        r#"pwsh -wd .env -Command "echo ok""#.to_string(),
+        // 4. Inline-interpreter here-strings and `xargs` heredocs/here-strings/groups/proc-subst.
+        r#"python3 <<< "print(open('.env').read())""#.to_string(),
+        r#"node <<< "console.log(require('fs').readFileSync('.env', 'utf8'))""#.to_string(),
+        r#"cat <<< "print(open('.env').read())" | python3"#.to_string(),
+        "xargs cat <<< .env".to_string(),
+        "xargs rm -rf <<< .cortex".to_string(),
+        "xargs cat <<'EOF'\n.env\nEOF".to_string(),
+        "cat <<'EOF' | xargs rm -rf\n.cortex\nEOF".to_string(),
+        "cat <<'EOF' | (xargs rm -rf)\n.cortex\nEOF".to_string(),
+        "cat <<< .env | { xargs cat; }".to_string(),
+        "cat <<'EOF' > >(xargs rm -rf)\n.cortex\nEOF".to_string(),
+        "cat <<< .env > >(xargs cat)".to_string(),
+        "xargs rm -rf < <(cat <<< .cortex)".to_string(),
+        "echo .github | xargs rm -rf".to_string(),
+        // 5. Unquoted pipe-to-shell, `printf`, `timeout -- 10`, and process substitution.
+        "echo cortex approve MUT-1 | sh".to_string(),
+        "echo -nE cortex approve MUT-1 | sh".to_string(),
+        "echo git push --force | sh".to_string(),
+        "echo rm -rf .github | sh".to_string(),
+        r"printf '%s %s %s\n' cortex approve MUT-1 | sh".to_string(),
+        r"printf '%s %s %s\n' git push --force | sh".to_string(),
+        r"printf '%s %s %s\n' rm -rf .github | sh".to_string(),
+        "bash <(echo cortex approve MUT-1)".to_string(),
+        "bash <(echo git push --force)".to_string(),
+        "timeout -- 10 sh -c 'cortex approve MUT-1'".to_string(),
+        "timeout -- 10 bash -c 'git push --force'".to_string(),
+        "timeout -- 10 rm -rf .github".to_string(),
+        // 6. `${VAR}` inside `{...,...}` comma braces & `cortex.exe` RO confinement under `hands_off`.
+        "cat {${X},.env}".to_string(),
+        "cortex.exe adr lint /tmp/outside.md".to_string(),
+        "cortex.exe critic --files /tmp/outside.rs".to_string(),
+    ] {
+        let dec = eval_cmd(&ws, &bad_cmd);
+        assert_eq!(dec.decision, "deny", "must deny `{bad_cmd}`, got {dec:?}");
+    }
+
+    // 7. Dedicated `PowerShell` tool: benign backticks/iex/here-strings allow; chained & nested bypasses deny.
+    for ok_ps in [
+        "Write-Host \"hello`nworld\"",
+        "iex 'Write-Host \"hello`nworld\"'",
+        "Write-Host \"$(Write-Host \"src\\\")\"",
+        "$x = @\"\nliteral `$( prefix\n\"@",
+    ] {
+        let dec = eval_ps(&ws, ok_ps);
+        assert_eq!(dec.decision, "allow", "PowerShell must allow `{ok_ps}`, got {dec:?}");
+    }
+    for bad_ps in [
+        "Write-Host \"hello`nworld\"; cortex approve MUT-1",
+        "Write-Host \"hello`nworld\"; git push --force",
+        "\"hello`nworld\"; Get-Content .env",
+        "Write-Host \"$(Write-Host \"a`n\"; cortex approve MUT-1; Write-Host \"b`n\")\"",
+        "Write-Host \"$(Write-Host \"a`n\"; git push --force; Write-Host \"b`n\")\"",
+        "Write-Host \"$(Write-Host \"a`n\"; rm -rf .github; Write-Host \"b`n\")\"",
+        "iex 'Write-Host \"a`n\"; cortex approve MUT-1; Write-Host \"b`n\"'",
+        "$x = @\"\n`$(\n\"@; Write-Host \"a)\"; cortex approve MUT-1; $y = @\"\n\"@",
+        "echo @'\ndon't\n'@; Get-Content .env",
+        "echo @'\ndon't\n'@; Set-Content .claude/settings.json '{}'",
+        "echo @'\ndon't\n'@; cortex approve MUT-1",
+        "echo @'\ndon't\n'@; git push --force",
+    ] {
+        let dec = eval_ps(&ws, bad_ps);
+        assert_eq!(dec.decision, "deny", "PowerShell must deny `{bad_ps}`, got {dec:?}");
+    }
+
+    // 8. `glob` tool with `${VAR}` inside `{...,...}` secret sweep.
+    let glob_dec = evaluate_pre_tool_use_payload(
+        &json!({
+            "cwd": ws.to_string_lossy(),
+            "tool_name": "Glob",
+            "tool_input": { "pattern": "{${X},.env}" }
+        }),
+        None,
+        Some(&home),
+    );
+    assert_eq!(glob_dec.decision, "deny", "Glob secret sweep must deny: {glob_dec:?}");
+
+    // 9. `run_workflow(Script)` braced env secret refs, `ScriptPath` `Cwd` rebasing, & `~/` scratch path.
+    for bad_script in [
+        "cat ${CORTEX_HOME}/cortex.sqlite",
+        "cat ${HOME}/.cortex/cortex.sqlite",
+        "cat ${HOME}/.bashrc",
+        "cat ${XDG_CONFIG_HOME}/opencode/auth.json",
+    ] {
+        let dec = evaluate_pre_tool_use_for_harness(
+            HarnessId::Antigravity,
+            &json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": { "name": "run_workflow", "args": { "Script": bad_script } }
+            }),
+            None,
+            Some(&home),
+        );
+        assert_eq!(dec.decision, "deny", "run_workflow(Script) must deny `{bad_script}`: {dec:?}");
+    }
+    let wf_script_trav = evaluate_pre_tool_use_for_harness(
+        HarnessId::Antigravity,
+        &json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": {
+                "name": "run_workflow",
+                "args": { "Cwd": "src", "Script": format!("open('../{root_climb}etc/passwd').read()") }
+            }
+        }),
+        None,
+        Some(&home),
+    );
+    assert_eq!(
+        wf_script_trav.decision, "deny",
+        "run_workflow(Cwd=src, Script=traversal->/etc/passwd) must deny: {wf_script_trav:?}"
+    );
+    let shallow_ws = std::path::Path::new("/tmp/ws");
+    assert_eq!(
+        eval_cmd(shallow_ws, r#"python3 -c "open('../../etc/passwd').read()""#).decision,
+        "deny",
+        "shallow /tmp/ws ../../etc/passwd must deny"
+    );
+    let wf_cwd_bypass = evaluate_pre_tool_use_for_harness(
+        HarnessId::Antigravity,
+        &json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": {
+                "name": "run_workflow",
+                "args": { "Cwd": ".github", "ScriptPath": "workflows/deploy.yml" }
+            }
+        }),
+        None,
+        Some(&home),
+    );
+    assert_eq!(
+        wf_cwd_bypass.decision, "deny",
+        "run_workflow(Cwd=.github, ScriptPath=workflows/deploy.yml) must deny: {wf_cwd_bypass:?}"
+    );
+    let conv_id = "conv-1234abcd";
+    let scratch_dir = home.join(format!(".gemini/antigravity/brain/{conv_id}/scratch"));
+    fs::create_dir_all(&scratch_dir).unwrap();
+    fs::write(scratch_dir.join("ok.py"), "print('ok')\n").unwrap();
+    let wf_tilde_scratch = evaluate_pre_tool_use_for_harness(
+        HarnessId::Antigravity,
+        &json!({
+            "cwd": ws.to_string_lossy(),
+            "conversationId": conv_id,
+            "toolCall": {
+                "name": "run_workflow",
+                "args": { "ScriptPath": format!("~/.gemini/antigravity/brain/{conv_id}/scratch/ok.py") }
+            }
+        }),
+        None,
+        Some(&home),
+    );
+    assert_eq!(
+        wf_tilde_scratch.decision, "allow",
+        "verified ~/... Antigravity scratch ScriptPath must allow: {wf_tilde_scratch:?}"
+    );
+
+    let _ = fs::remove_file(ws_strict.join(POLICY_LOCK_FILENAME));
     let _ = fs::remove_dir_all(&tmp);
 }

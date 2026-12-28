@@ -1,10 +1,8 @@
-//! Clap-derived multi-level `cortex` CLI governance classifier (`ADR-0022`, `ADR-0017` §4.2–4.3,
-//! `DF-317-02`).
+//! Clap-derived multi-level `cortex` CLI governance classifier (`ADR-0022`, `ADR-20261228-A1E4E5`).
 //!
-//! Single source of truth shared across POSIX shell scanning (`governance_bypass.rs`),
-//! host-language inline script subtoken scanning (`governance_bypass_rules.rs`),
-//! `host_readonly/exec_and_tail.rs`, and `ADR-0020` read-only path confinement
-//! (`protected_targets.rs`). Verified recursively against `Cli::command()` in CI.
+//! Single source of truth shared across POSIX shell scanning (`governance_bypass.rs`) and
+//! `ADR-0020` read-only path confinement (`protected_targets.rs`). Verified recursively against
+//! `Cli::command()` in CI.
 
 #![forbid(unsafe_code)]
 
@@ -14,14 +12,14 @@ use super::shell_lexer::ShellWord;
 use super::wrappers::unwrap_command_wrappers;
 
 pub(super) use super::cortex_cli_policy_confinement::{
-    CortexRoScanMode, check_cortex_inline_subtokens, check_cortex_ro_confined_arg,
-    classify_cortex_cmd_for_scan,
+    CortexRoScanMode, check_cortex_ro_confined_arg, classify_cortex_cmd_for_scan,
 };
 #[cfg(test)]
-pub(crate) use super::cortex_cli_policy_table::CONDITIONAL_TOP_LEVEL_CORTEX_SUBCOMMANDS;
+pub(crate) use super::cortex_cli_policy_table::{
+    CONDITIONAL_TOP_LEVEL_CORTEX_SUBCOMMANDS, is_forbidden_or_conditional_cortex_subcmd,
+};
 pub(crate) use super::cortex_cli_policy_table::{
     MUTATING_FORBIDDEN_CLI_PATHS, READ_ONLY_SAFE_SPECS, TOP_LEVEL_ALLOWED_BOOL_FLAGS, is_cli_flag,
-    is_forbidden_or_conditional_cortex_subcmd,
 };
 use super::cortex_cli_policy_table::{
     PositionalPolicy, ReadOnlyCliSpec, find_ro_spec, has_ro_descendant_exact, is_mutating_path_ci,
@@ -465,7 +463,7 @@ pub(super) fn check_cortex_shell_words(
 }
 
 /// Return the global `words` index of the true command word in `cmd_idx` after unwrapping
-/// transparent command wrappers (`env`, `command`, `arch`, `nice`, `timeout`, `sudo`, `script`, etc.).
+/// core transparent command wrappers (`env`, `command`, `nice`, `timeout`, `sudo`, `doas`, `xargs`, etc.).
 pub(super) fn find_unwrapped_cmd_word_idx(
     words: &[ShellWord],
     cmd_idx: usize,

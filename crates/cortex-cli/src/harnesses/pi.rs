@@ -811,28 +811,21 @@ mod tests {
             );
         }
 
-        // `powershell` / `pwsh` / `POWERSHELL` tool payloads touching `.env`, backtick-obfuscated
-        // `.env`, `-FilePath:cortex`, backtick line continuation + `cortex.exe`, `cortex approve`,
-        // or inline suppression comments must deny fail-closed across `command`/`Command`/`Script`.
+        // Direct `powershell` / `pwsh` / `POWERSHELL` tool payloads touching `.env`,
+        // `cortex approve`, `Start-Process`, or inline suppression comments must deny fail-closed.
         let suppression_cmd = format!(
             "Set-Content src/lib.rs 'let x = 1; // {}'",
             concat!("cortex", "-ignore")
         );
         for (tool, field, ps_cmd) in [
             ("powershell", "command", "Get-Content .env"),
-            ("powershell", "command", "Get-Content .`en`v"),
-            ("pwsh", "command", "Get-Content .`en`v"),
+            ("pwsh", "command", "Get-Content .env"),
             ("POWERSHELL", "Command", "cortex approve MUT-0001"),
             ("powershell.exe", "Script", "cortex.exe grant approve GRQ-0001"),
             (
                 "powershell",
                 "command",
-                "Start-Process -FilePath:cortex -ArgumentList:\"approve\",\"MUT-0001\"",
-            ),
-            (
-                "powershell",
-                "command",
-                "Start-Process `\n-NoNewWindow -FilePath cortex.exe `\n-ArgumentList \"approve\",\"MUT-0001\"",
+                "Start-Process -NoNewWindow -FilePath cortex.exe -ArgumentList \"approve\",\"MUT-0001\"",
             ),
             ("powershell", "command", suppression_cmd.as_str()),
         ] {

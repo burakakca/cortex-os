@@ -1,6 +1,6 @@
-//! Per-command CLI flag classification rules for `grep`/`rg`, `git`, `env`, `flock`/`script`,
-//! inline interpreters, `cut`, hardened read-only utilities, and clustered short options shared
-//! by [`super::cmd_classifier::CommandCursor`].
+//! Per-command CLI flag classification rules for `grep`/`rg`, `git`, `env`, inline interpreters,
+//! `cut`, hardened read-only utilities, and clustered short options shared by
+//! [`super::cmd_classifier::CommandCursor`].
 
 #![forbid(unsafe_code)]
 
@@ -174,31 +174,11 @@ pub(super) fn classify_env<'a>(st: &mut CmdState, tok: &'a str) -> ArgRole<'a> {
     ArgRole::Operand
 }
 
-pub(super) fn classify_flock_script<'a>(st: &mut CmdState, tok: &'a str) -> ArgRole<'a> {
-    if st.env_expect_split_str {
-        st.env_expect_split_str = false;
-        return ArgRole::ShellCommand(tok);
-    }
-    if !st.saw_dd {
-        if tok == "--" { st.saw_dd = true; return ArgRole::FlagOnly; }
-        if is_long_abbrev(tok, "--command", 1) { st.env_expect_split_str = true; return ArgRole::FlagOnly; }
-        if let Some(rest) = strip_long_abbrev_eq(tok, "--command", 1) {
-            return ArgRole::ShellCommand(rest);
-        }
-        match find_clustered_script_flag(tok, b"c") {
-            ClusteredFlag::ExpectNext => { st.env_expect_split_str = true; return ArgRole::FlagOnly; }
-            ClusteredFlag::Inline(rest) => return ArgRole::ShellCommand(rest),
-            ClusteredFlag::None => {}
-        }
-    }
-    ArgRole::Operand
-}
-
 pub(super) fn classify_inline<'a>(st: &mut CmdState, cmd: &str, word: &'a ShellWord) -> ArgRole<'a> {
     let tok = word.assembled.as_str();
     if st.expect_script {
         st.expect_script = false;
-        return ArgRole::InlineScript { code: tok, raw: Some(&word.raw), recurse_shell: true, is_sed: false };
+        return ArgRole::InlineScript { code: tok, is_sed: false };
     }
     if cmd == "deno" {
         if !st.deno_eval {
@@ -208,19 +188,19 @@ pub(super) fn classify_inline<'a>(st: &mut CmdState, cmd: &str, word: &'a ShellW
         if !st.saw_dd && tok == "--" { st.saw_dd = true; return ArgRole::FlagOnly; }
         if !st.saw_dd && tok.starts_with('-') { return ArgRole::FlagOnly; }
         st.deno_eval = false;
-        return ArgRole::InlineScript { code: tok, raw: Some(&word.raw), recurse_shell: true, is_sed: false };
+        return ArgRole::InlineScript { code: tok, is_sed: false };
     }
     if !st.saw_dd && tok == "--" { st.saw_dd = true; return ArgRole::FlagOnly; }
     if !st.saw_dd {
         if matches!(cmd, "node" | "nodejs" | "bun") {
             if matches!(tok, "--eval" | "--print") { st.expect_script = true; return ArgRole::FlagOnly; }
             if let Some(code) = tok.strip_prefix("--eval=").or_else(|| tok.strip_prefix("--print=")) {
-                return ArgRole::InlineScript { code, raw: None, recurse_shell: true, is_sed: false };
+                return ArgRole::InlineScript { code, is_sed: false };
             }
         } else if cmd == "php" {
             if tok == "--run" { st.expect_script = true; return ArgRole::FlagOnly; }
             if let Some(code) = tok.strip_prefix("--run=") {
-                return ArgRole::InlineScript { code, raw: None, recurse_shell: true, is_sed: false };
+                return ArgRole::InlineScript { code, is_sed: false };
             }
         }
         let flags: &[u8] = if is_python_cmd(cmd) { b"c" }
@@ -230,7 +210,7 @@ pub(super) fn classify_inline<'a>(st: &mut CmdState, cmd: &str, word: &'a ShellW
             else { b"e" };
         match find_clustered_script_flag(tok, flags) {
             ClusteredFlag::ExpectNext => { st.expect_script = true; return ArgRole::FlagOnly; }
-            ClusteredFlag::Inline(code) => return ArgRole::InlineScript { code, raw: None, recurse_shell: true, is_sed: false },
+            ClusteredFlag::Inline(code) => return ArgRole::InlineScript { code, is_sed: false },
             ClusteredFlag::None => {}
         }
     }
@@ -638,6 +618,156 @@ pub(super) fn evaluate_sed_command_ro_safe(args: &[&ShellWord]) -> bool {
         }
     }
     saw_quiet && !expect_expr && !expect_len && !scripts.is_empty() && scripts.iter().all(|s| is_strict_ro_sed_script(s))
+}
+
+/// Extract candidate file targets from an unsafe `sed` script by walking addresses, `s<d>…`
+/// substitutions, and `w`/`W`/`r`/`R` filename tails (plus subtoken fallback for arbitrary forms).
+pub(super) fn extract_sed_script_file_targets(script: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = script.as_bytes();
+    let mut i = 0usize;
+    let is_sep = |b: u8| matches!(b, b';' | b'\n' | b'\r' | b'}' | b'#');
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b';' | b'{' | b'}') {
+            i += 1;
+        }
+        if i >= bytes.len() { break; }
+        if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+            continue;
+        }
+        while i < bytes.len() {
+            match bytes[i] {
+                b'0'..=b'9' | b',' | b'$' | b'!' | b'+' | b'~' | b' ' | b'\t' => i += 1,
+                b'/' => {
+                    let Some(n) = skip_sed_delimited(script, i + 1, '/', true) else { i = bytes.len(); break; };
+                    i = n;
+                }
+                b'\\' => {
+                    let Some(d) = script.get(i + 1..).and_then(|s| s.chars().next()) else { i = bytes.len(); break; };
+                    if matches!(d, '\n' | '\r') { i += 1; break; }
+                    let Some(n) = skip_sed_delimited(script, i + 1 + d.len_utf8(), d, true) else { i = bytes.len(); break; };
+                    i = n;
+                }
+                _ => break,
+            }
+        }
+        if i >= bytes.len() { break; }
+        match bytes[i] {
+            b'w' | b'W' | b'r' | b'R' => {
+                i += 1;
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') { i += 1; }
+                let start = i;
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') { i += 1; }
+                let tail = script[start..i].trim();
+                if !tail.is_empty() { out.push(tail.to_string()); }
+            }
+            b's' => {
+                let Some(d) = script.get(i + 1..).and_then(|s| s.chars().next()) else { break; };
+                if d.is_ascii_whitespace() || d == '\\' { i += 1; continue; }
+                let Some(r) = skip_sed_delimited(script, i + 1 + d.len_utf8(), d, true) else { break; };
+                let Some(mut f) = skip_sed_delimited(script, r, d, false) else { break; };
+                while f < bytes.len() && !is_sep(bytes[f]) {
+                    if matches!(bytes[f], b'w' | b'W') {
+                        f += 1;
+                        while f < bytes.len() && matches!(bytes[f], b' ' | b'\t') { f += 1; }
+                        let start = f;
+                        while f < bytes.len() && !matches!(bytes[f], b'\n' | b'\r') { f += 1; }
+                        let tail = script[start..f].trim();
+                        if !tail.is_empty() { out.push(tail.to_string()); }
+                        break;
+                    }
+                    f += 1;
+                }
+                i = f;
+            }
+            _ => {
+                while i < bytes.len() && !is_sep(bytes[i]) { i += 1; }
+            }
+        }
+    }
+    for (sub, _) in super::shell_quotes::scan_command_subtokens(script) {
+        out.push(sub);
+    }
+    out
+}
+
+/// Return `true` iff an `awk` script performs file/pipe redirection (`>`, `>>`, `|`) or invokes
+/// `system(...)` outside `"..."` string literals and `/.../` regex literals.
+pub(super) fn awk_script_has_write_or_pipe_redir(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let (mut i, mut paren_depth, mut in_print, mut can_start_regex) = (0usize, 0usize, false, true);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() { i += 2; continue; }
+                let done = bytes[i] == b'"';
+                i += 1;
+                if done { break; }
+            }
+            can_start_regex = false;
+            continue;
+        }
+        if b == b'/' && can_start_regex {
+            i += 1;
+            let mut in_cls = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() { i += 2; continue; }
+                if bytes[i] == b'[' { in_cls = true; i += 1; continue; }
+                if bytes[i] == b']' && in_cls { in_cls = false; i += 1; continue; }
+                let done = !in_cls && bytes[i] == b'/';
+                i += 1;
+                if done { break; }
+            }
+            can_start_regex = false;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+            let ident = &code[start..i];
+            if ident.eq_ignore_ascii_case("system") {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() { j += 1; }
+                if bytes.get(j) == Some(&b'(') {
+                    return true;
+                }
+            } else if matches!(ident, "print" | "printf") {
+                in_print = true;
+            }
+            can_start_regex = matches!(ident, "print" | "printf" | "return" | "if" | "while" | "for" | "in");
+            continue;
+        }
+        match b {
+            b'>' => {
+                if bytes.get(i + 1) == Some(&b'>') { return true; }
+                if bytes.get(i + 1) == Some(&b'=') { i += 2; can_start_regex = true; continue; }
+                if in_print && paren_depth == 0 { return true; }
+                can_start_regex = true;
+            }
+            b'|' => {
+                if bytes.get(i + 1) == Some(&b'|') { i += 2; can_start_regex = true; continue; }
+                return true;
+            }
+            b'(' => { paren_depth += 1; can_start_regex = true; }
+            b')' => { paren_depth = paren_depth.saturating_sub(1); can_start_regex = false; }
+            b'{' | b'}' | b';' | b'\n' => { in_print = false; can_start_regex = true; }
+            b',' | b'!' | b'~' | b'&' | b'?' | b':' | b'=' | b'<' | b'+' | b'-' | b'*' | b'%' | b'^' => {
+                can_start_regex = true;
+            }
+            b']' | b'$' => { can_start_regex = false; }
+            _ if b.is_ascii_digit() => { can_start_regex = false; }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Detect indirect file-list, manifest, magic-file, or preprocessor-exec flags across hardened

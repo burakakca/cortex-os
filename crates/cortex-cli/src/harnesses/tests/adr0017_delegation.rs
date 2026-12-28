@@ -504,9 +504,9 @@ fn adr0019_group6_execution_plane_blocking_and_dynamic_commands_parity() {
         &ws,
         &home,
         "run_workflow",
-        json!({ "Script": "import os\nos.system('cortex approve MUT-1')\n" }),
+        json!({ "Script": "print(open('.env').read())\n" }),
     );
-    assert_eq!(wf_dec.decision, "deny", "run_workflow Script must still block cortex approve");
+    assert_eq!(wf_dec.decision, "deny", "run_workflow Script must still block direct .env secret reads");
 
     let write_sup = eval_agy(
         &ws,

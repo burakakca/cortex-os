@@ -10,10 +10,8 @@ pub(super) fn is_shell_reserved_cmd_prefix(base: &str) -> bool {
 pub(super) fn is_command_wrapper(base: &str) -> bool {
     matches!(
         base,
-        "env" | "command" | "exec" | "nohup" | "time" | "nice" | "sudo"
-            | "timeout" | "gtimeout" | "caffeinate" | "arch" | "stdbuf" | "setsid" | "xargs"
-            | "builtin" | "flock" | "script" | "ionice" | "doas" | "strace" | "taskset"
-            | "chrt"
+        "env" | "command" | "exec" | "nohup" | "time" | "nice" | "sudo" | "doas"
+            | "timeout" | "gtimeout" | "xargs" | "builtin"
     )
 }
 
@@ -42,34 +40,6 @@ fn is_short_ending_any(tok: &str, chars: &[u8]) -> bool {
         && chars.contains(&b[b.len() - 1])
 }
 
-pub(super) enum WrapperFlagEffect { None, ExpectOptArg, ClearPos { take_opt_arg: bool }, StopWrapper }
-
-pub(super) fn wrapper_flag_effect(wrapper: Option<&str>, tok: &str) -> WrapperFlagEffect {
-    let has_short_c = tok.len() >= 2 && !tok.starts_with("--")
-        && tok.as_bytes()[1..].iter().take_while(|b| b.is_ascii_alphanumeric()).any(|&b| b == b'c');
-    if matches!(wrapper, Some("flock" | "script"))
-        && (is_long_abbrev(tok, "--command", if wrapper == Some("script") { 1 } else { 3 })
-            || strip_long_abbrev_eq(tok, "--command", if wrapper == Some("script") { 1 } else { 3 }).is_some()
-            || has_short_c)
-    {
-        return WrapperFlagEffect::StopWrapper;
-    }
-    if wrapper == Some("taskset") {
-        if matches!(tok, "-p") || is_long_abbrev(tok, "--pid", 1) || strip_long_abbrev_eq(tok, "--pid", 1).is_some() {
-            return WrapperFlagEffect::StopWrapper;
-        }
-        if tok.starts_with("-c") || is_long_abbrev(tok, "--cpu-list", 1) || strip_long_abbrev_eq(tok, "--cpu-list", 1).is_some() {
-            return WrapperFlagEffect::ClearPos { take_opt_arg: wrapper_flag_takes_arg(wrapper, tok) };
-        }
-    }
-    if wrapper == Some("chrt")
-        && (matches!(tok, "-p") || is_long_abbrev(tok, "--pid", 1) || strip_long_abbrev_eq(tok, "--pid", 1).is_some())
-    {
-        return WrapperFlagEffect::StopWrapper;
-    }
-    if wrapper_flag_takes_arg(wrapper, tok) { WrapperFlagEffect::ExpectOptArg } else { WrapperFlagEffect::None }
-}
-
 pub(super) fn wrapper_flag_takes_arg(wrapper: Option<&str>, tok: &str) -> bool {
     let Some(w) = wrapper else { return false };
     if tok.contains('=') { return false; }
@@ -85,7 +55,7 @@ pub(super) fn wrapper_flag_takes_arg(wrapper: Option<&str>, tok: &str) -> bool {
         }
         "nice" => is_short_ending_any(tok, b"n") || is_long_abbrev(tok, "--adjustment", 1),
         "sudo" => {
-            is_short_ending_any(tok, b"ugChprtTU")
+            is_short_ending_any(tok, b"ugChprtTUD")
                 || is_long_abbrev(tok, "--user", 1)
                 || is_long_abbrev(tok, "--group", 1)
                 || is_long_abbrev(tok, "--close-from", 2)
@@ -102,15 +72,7 @@ pub(super) fn wrapper_flag_takes_arg(wrapper: Option<&str>, tok: &str) -> bool {
                 || is_long_abbrev(tok, "--kill-after", 1)
                 || is_long_abbrev(tok, "--signal", 1)
         }
-        "caffeinate" => is_short_ending_any(tok, b"tw"),
         "exec" => is_short_ending_any(tok, b"a"),
-        "arch" => tok == "-arch" || is_short_ending_any(tok, b"ed"),
-        "stdbuf" => {
-            is_short_ending_any(tok, b"ioe")
-                || is_long_abbrev(tok, "--input", 1)
-                || is_long_abbrev(tok, "--output", 1)
-                || is_long_abbrev(tok, "--error", 1)
-        }
         "xargs" => {
             is_short_ending_any(tok, b"InPdLsJaERS")
                 || is_long_abbrev(tok, "--replace", 2)
@@ -123,62 +85,17 @@ pub(super) fn wrapper_flag_takes_arg(wrapper: Option<&str>, tok: &str) -> bool {
                 || is_long_abbrev(tok, "--eof", 2)
                 || is_long_abbrev(tok, "--process-slot-var", 2)
         }
-        "flock" => {
-            is_short_ending_any(tok, b"wEc")
-                || is_long_abbrev(tok, "--wait", 1)
-                || is_long_abbrev(tok, "--timeout", 1)
-                || is_long_abbrev(tok, "--conflict-exit-code", 2)
-                || is_long_abbrev(tok, "--command", 3)
-        }
-        "script" => {
-            is_short_ending_any(tok, b"ctTIOBmo")
-                || is_long_abbrev(tok, "--command", 1)
-                || is_long_abbrev(tok, "--timing", 1)
-                || is_long_abbrev(tok, "--log-timing", 5)
-                || is_long_abbrev(tok, "--log-in", 5)
-                || is_long_abbrev(tok, "--log-out", 5)
-                || is_long_abbrev(tok, "--log-io", 6)
-                || is_long_abbrev(tok, "--logging-format", 4)
-                || is_long_abbrev(tok, "--output-limit", 1)
-        }
-        "ionice" => {
-            is_short_ending_any(tok, b"cnpPu")
-                || is_long_abbrev(tok, "--class", 1)
-                || is_long_abbrev(tok, "--classdata", 6)
-                || is_long_abbrev(tok, "--pid", 2)
-                || is_long_abbrev(tok, "--pgid", 2)
-                || is_long_abbrev(tok, "--uid", 1)
-        }
         "doas" => is_short_ending_any(tok, b"Cu"),
-        "strace" => {
-            is_short_ending_any(tok, b"oepusSPEIObUa")
-                || is_long_abbrev(tok, "--output", 3)
-                || is_long_abbrev(tok, "--trace", 2)
-                || is_long_abbrev(tok, "--attach", 2)
-                || is_long_abbrev(tok, "--user", 1)
-                || is_long_abbrev(tok, "--string-limit", 2)
-                || is_long_abbrev(tok, "--sort-by", 2)
-                || is_long_abbrev(tok, "--trace-path", 7)
-                || is_long_abbrev(tok, "--env", 1)
-                || is_long_abbrev(tok, "--interruptible", 2)
-                || is_long_abbrev(tok, "--overhead", 2)
-                || is_long_abbrev(tok, "--detach-on", 2)
-                || is_long_abbrev(tok, "--columns", 2)
-        }
-        "taskset" => is_short_ending_any(tok, b"c") || is_long_abbrev(tok, "--cpu-list", 1),
-        "chrt" => {
-            is_short_ending_any(tok, b"TPD")
-                || is_long_abbrev(tok, "--sched-runtime", 8)
-                || is_long_abbrev(tok, "--sched-deadline", 8)
-                || is_long_abbrev(tok, "--sched-period", 8)
-        }
         _ => false,
     }
 }
 
-/// Tokenize a shell/script `CommandLine` into `(subtoken, is_command_position)` pairs.
+/// Tokenize a shell/script `CommandLine` into `(subtoken, is_command_position)` pairs,
+/// preserving `${...}` parameter-expansion spans intact so `${HOME}/...` and `${CORTEX_HOME}`
+/// reach token classifiers unsplit.
 pub fn scan_command_subtokens(cmd_str: &str) -> Vec<(String, bool)> {
-    let (mut out, mut buf, mut at_cmd, mut next_redir) = (Vec::new(), String::new(), true, false);
+    let (mut out, mut buf, mut at_cmd, mut next_redir, mut param_brace_depth) =
+        (Vec::new(), String::new(), true, false, 0usize);
     let mut push = |buf: &mut String, at_cmd: &mut bool, next_redir: &mut bool, env_lhs: bool| {
         if buf.is_empty() { return; }
         let tok = std::mem::take(buf);
@@ -189,16 +106,25 @@ pub fn scan_command_subtokens(cmd_str: &str) -> Vec<(String, bool)> {
         out.push((tok, is_cmd));
     };
     for ch in cmd_str.chars() {
-        if ch.is_whitespace() || matches!(ch, ')' | '[' | ']' | '}' | ',' | '\'' | '"') {
+        if ch == '{' && buf.ends_with('$') {
+            param_brace_depth += 1;
+            buf.push(ch);
+        } else if ch == '}' && param_brace_depth > 0 {
+            param_brace_depth -= 1;
+            buf.push(ch);
+        } else if ch.is_whitespace() || matches!(ch, ')' | '[' | ']' | '}' | ',' | '\'' | '"') {
+            param_brace_depth = 0;
             push(&mut buf, &mut at_cmd, &mut next_redir, false);
         } else if matches!(ch, ';' | '|' | '&' | '`' | '(' | '{') {
+            param_brace_depth = 0;
             push(&mut buf, &mut at_cmd, &mut next_redir, false);
             at_cmd = true; next_redir = false;
         } else if matches!(ch, '<' | '>') {
+            param_brace_depth = 0;
             if !buf.is_empty() && buf.bytes().all(|b| b.is_ascii_digit()) { buf.clear(); }
             else { push(&mut buf, &mut at_cmd, &mut next_redir, false); }
             next_redir = true;
-        } else if ch == '=' {
+        } else if ch == '=' && param_brace_depth == 0 {
             let is_env = at_cmd && !next_redir && !buf.is_empty() && buf.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
             push(&mut buf, &mut at_cmd, &mut next_redir, is_env);
             if is_env { next_redir = true; }
@@ -216,7 +142,11 @@ fn kw_at(chars: &[char], pos: usize, kw: &[char]) -> bool {
             || matches!(chars[pos + kw.len()], ' ' | '\t' | '\n' | ';' | '|' | '&' | ')' | '}'))
 }
 
-pub(super) fn extract_dollar_paren(chars: &[char], start: usize) -> (String, usize, bool) {
+pub(super) fn extract_dollar_paren(
+    chars: &[char],
+    start: usize,
+    ps_mode: bool,
+) -> (String, usize, bool) {
     let (mut j, mut depth, mut case_d, mut sq, mut ansi_sq, mut dq) = (start + 2, 1usize, 0usize, false, false, false);
     while j < chars.len() && depth > 0 {
         let c = chars[j];
@@ -224,18 +154,20 @@ pub(super) fn extract_dollar_paren(chars: &[char], start: usize) -> (String, usi
         else if ansi_sq {
             if c == '\\' && j + 1 < chars.len() { j += 2; } else { ansi_sq = c != '\''; j += 1; }
         } else if dq {
-            if c == '\\' && j + 1 < chars.len() { j += 2; } else { dq = c != '"'; j += 1; }
+            if ps_mode {
+                if c == '`' && j + 1 < chars.len() { j += 2; } else { dq = c != '"'; j += 1; }
+            } else if c == '\\' && j + 1 < chars.len() { j += 2; } else { dq = c != '"'; j += 1; }
         } else if c == '#' && (j == start + 2 || matches!(chars[j - 1], ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | '{')) {
             while j < chars.len() && chars[j] != '\n' { j += 1; }
-        } else if c == '\\' && j + 1 < chars.len() { j += 2; }
-        else if c == '$' && chars.get(j + 1) == Some(&'\'') { ansi_sq = true; j += 2; }
-        else if c == '$' && chars.get(j + 1) == Some(&'"') { dq = true; j += 2; }
+        } else if !ps_mode && c == '\\' && j + 1 < chars.len() { j += 2; }
+        else if !ps_mode && c == '$' && chars.get(j + 1) == Some(&'\'') { ansi_sq = true; j += 2; }
+        else if !ps_mode && c == '$' && chars.get(j + 1) == Some(&'"') { dq = true; j += 2; }
         else if c == '\'' { sq = true; j += 1; }
         else if c == '"' { dq = true; j += 1; }
         else if c == '(' { depth += 1; j += 1; }
         else if c == ')' { if !(depth == 1 && case_d > 0) { depth -= 1; } j += 1; }
-        else if kw_at(chars, j, &['c', 'a', 's', 'e']) { case_d += 1; j += 4; }
-        else if kw_at(chars, j, &['e', 's', 'a', 'c']) { case_d = case_d.saturating_sub(1); j += 4; }
+        else if !ps_mode && kw_at(chars, j, &['c', 'a', 's', 'e']) { case_d += 1; j += 4; }
+        else if !ps_mode && kw_at(chars, j, &['e', 's', 'a', 'c']) { case_d = case_d.saturating_sub(1); j += 4; }
         else { j += 1; }
     }
     let closed = depth == 0 && !sq && !ansi_sq && !dq;
@@ -321,7 +253,7 @@ pub(super) fn extract_arith_subst(chars: &[char], start: usize) -> (Vec<String>,
         let c = chars[j];
         if c == ')' && pdepth == 0 && chars.get(j + 1) == Some(&')') { return (nested, j + 2, closed); }
         if c == '$' && chars.get(j + 1) == Some(&'(') && chars.get(j + 2) != Some(&'(') {
-            let (inner, next_j, ok) = extract_dollar_paren(chars, j);
+            let (inner, next_j, ok) = extract_dollar_paren(chars, j, false);
             closed &= ok;
             if !inner.trim().is_empty() { nested.push(inner); }
             j = next_j;
@@ -349,7 +281,7 @@ pub(super) fn extract_unquoted_heredoc_substs(body: &str) -> (Vec<String>, bool)
             if !ok { unclosed = true; }
             out.extend(nested); i = next_i;
         } else if c == '$' && chars.get(i + 1) == Some(&'(') {
-            let (inner, next_i, ok) = extract_dollar_paren(&chars, i);
+            let (inner, next_i, ok) = extract_dollar_paren(&chars, i, false);
             if !ok { unclosed = true; }
             if !inner.trim().is_empty() { out.push(inner); }
             i = next_i;

@@ -12,7 +12,8 @@ pub(crate) const TOP_LEVEL_ALLOWED_BOOL_FLAGS: &[&str] =
     &["-V", "--version", "--ast-grep", "--all", "-h", "--help"];
 
 /// Conditional top-level `cortex` command groups requiring multi-level subcommand / flag
-/// classification (`ADR-0022` §2.5, synchronized with `host_readonly/exec_and_tail.rs`).
+/// classification (`ADR-0022` §2.5).
+#[cfg(test)]
 pub(crate) const CONDITIONAL_TOP_LEVEL_CORTEX_SUBCOMMANDS: &[&str] =
     &["adr", "rules", "scip", "critic", "spec", "audit", "stats"];
 
@@ -301,7 +302,8 @@ pub(crate) fn is_cli_flag(tok: &str) -> bool {
         .is_some_and(u8::is_ascii_alphanumeric)
 }
 
-/// Synchronized predicate used by `host_readonly/exec_and_tail.rs` (`ADR-0022` §2.5).
+/// Predicate classifying forbidden or conditional top-level `cortex` subcommands (`ADR-0022` §2.5).
+#[cfg(test)]
 pub(crate) fn is_forbidden_or_conditional_cortex_subcmd(sub_low: &str) -> bool {
     CONDITIONAL_TOP_LEVEL_CORTEX_SUBCOMMANDS.contains(&sub_low)
         || MUTATING_FORBIDDEN_CLI_PATHS.iter().any(|p| p[0] == sub_low)

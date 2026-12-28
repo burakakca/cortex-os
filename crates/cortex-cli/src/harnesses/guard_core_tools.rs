@@ -8,21 +8,19 @@
 use crate::harnesses::HarnessId;
 use crate::harnesses::guard_core::{
     PreToolUseDecision, classify_protected_candidate_pub, collect_file_and_dir_phase1_pub,
-    collect_shell_command_phase1_pub, collect_workflow_script_shell_phase1_pub,
+    collect_shell_command_phase1_pub,
 };
 use crate::harnesses::guard_core_denials::{
-    Tier2Candidate, deny_tier1_invariant, truncate_token, with_rule_prefix,
+    Tier2Candidate, deny_tier1_invariant, truncate_token,
 };
-use crate::harnesses::harness_runtime_paths::is_verified_antigravity_scratch_script_path;
+use crate::harnesses::harness_runtime_paths::resolve_verified_antigravity_scratch_script_path;
 use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
 use crate::harnesses::patch_shell_scan::{
-    ScanIntent, WorkflowScopedItems, WorkflowStepCwd, WorkflowStepTargetKind,
-    canonicalize_ws_cwd_segments, collect_file_targets_and_contents_with_cmds,
-    collect_workflow_scoped_items, contains_inline_suppression_comment,
-    extract_unified_patch_target_paths_for_ws, get_unique_str_norm, is_cwd_rel_tainted,
-    norm_key_alnum, rebase_relative_targets_with_cwd, resolve_workflow_step_cwd_rel,
-    scan_host_inline_script_governance, scan_workflow_script_git,
-    scan_workflow_script_paths_with_cwd,
+    WorkflowScopedItems, WorkflowStepCwd, WorkflowStepTargetKind, canonicalize_ws_cwd_segments,
+    collect_file_targets_and_contents_with_cmds, collect_workflow_scoped_items,
+    contains_inline_suppression_comment, extract_unified_patch_target_paths_for_ws,
+    get_unique_str_norm, is_cwd_rel_tainted, norm_key_alnum, rebase_relative_targets_with_cwd,
+    resolve_workflow_step_cwd_rel, scan_workflow_script_paths_with_cwd,
 };
 use crate::harnesses::path_namei::{
     normalize_lexical_abs, resolve_kernel_abs_preserving_tail,
@@ -38,12 +36,8 @@ use cortex_core::grants::{
 };
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
-use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path};
-
-/// Maximum readable size (`256 KiB`) for `run_workflow(ScriptPath=...)` content inspection (`ADR-0014` §1).
-const MAX_WORKFLOW_SCRIPT_BYTES: u64 = 256 * 1024;
 
 pub(crate) use crate::harnesses::guard_delegation::evaluate_delegation_or_schedule_tool;
 pub(crate) use crate::harnesses::guard_search_sweep::evaluate_read_only_search_sweep;
@@ -284,17 +278,18 @@ pub(crate) fn evaluate_read_resource_tool(
     }
 }
 
-/// Open and read a `run_workflow(ScriptPath=...)` file strictly via `O_NOFOLLOW | O_NONBLOCK`,
-/// rejecting symlinks, non-regular files, oversized files (`> 256 KiB`), and paths outside
-/// authorized workspace scope or verified Antigravity conversation `brain/<convId>/scratch/**`.
-fn read_verified_workflow_script_nofollow(
+/// Validate a `run_workflow(ScriptPath=...)` file path strictly via `O_NOFOLLOW | O_NONBLOCK`,
+/// rejecting symlinks, non-regular files, and paths outside authorized workspace scope or verified
+/// Antigravity conversation `brain/<convId>/scratch/**` without scraping workspace script bodies
+/// (`ADR-20261228-A1E4E5`).
+fn validate_verified_workflow_script_path_nofollow(
     raw_script_path: &str,
     effective_cwd: &Path,
     harness_opt: Option<HarnessId>,
     payload: &Value,
     ctx: &PathContext<'_>,
     ws_canon: &str,
-) -> Result<String, String> {
+) -> Result<(), String> {
     let trimmed = raw_script_path.trim();
     if trimmed.is_empty()
         || has_percent_encoded_path_smuggling(trimmed)
@@ -311,52 +306,58 @@ fn read_verified_workflow_script_nofollow(
         return Err("ScriptPath forbids `..` traversal components".to_string());
     }
 
-    let in_agy_scratch = is_verified_antigravity_scratch_script_path(
+    let scratch_path_opt = resolve_verified_antigravity_scratch_script_path(
         harness_opt,
         stripped,
         payload,
         ctx.home_dir,
     );
+    let in_agy_scratch = scratch_path_opt.is_some();
 
-    let abs_path = if p.is_absolute() {
+    let abs_path = if let Some(sp) = scratch_path_opt {
+        sp
+    } else if p.is_absolute() {
         p.to_path_buf()
     } else {
         effective_cwd.join(p)
     };
 
     if !in_agy_scratch {
-        // Must stay strictly inside workspace and never point to a Tier-1 / Tier-2B secret path.
-        if is_secret_or_external_path_ctx(stripped, ctx)
-            || is_protected_governance_path_ctx(stripped, ctx)
+        let abs_str = normalize_lexical_abs(&abs_path.to_string_lossy().replace('\\', "/"));
+        let Some(canon_str) = resolve_kernel_abs_preserving_tail(&abs_str) else {
+            return Err("ScriptPath could not be canonically resolved".to_string());
+        };
+        if [stripped, abs_str.as_str(), canon_str.as_str()]
+            .into_iter()
+            .any(|cand| {
+                is_secret_or_external_path_ctx(cand, ctx)
+                    || is_protected_governance_path_ctx(cand, ctx)
+            })
         {
             return Err(format!(
                 "ScriptPath `{}` targets a protected governance, secret, or external path",
                 truncate_token(trimmed)
             ));
         }
-        let abs_str = normalize_lexical_abs(&abs_path.to_string_lossy().replace('\\', "/"));
-        let Some(canon_str) = resolve_kernel_abs_preserving_tail(&abs_str) else {
-            return Err("ScriptPath could not be canonically resolved".to_string());
-        };
         if strip_path_prefix_ci(&canon_str, ws_canon).is_none() {
             return Err("ScriptPath escapes authorized workspace scope".to_string());
         }
-        // Reject symlinks on every workspace-relative ancestor component.
-        if let Some(rel) = strip_path_prefix_ci(&abs_str, &ctx.ws_lex)
+        let Some(rel) = strip_path_prefix_ci(&abs_str, &ctx.ws_lex)
             .or_else(|| strip_path_prefix_ci(&abs_str, ws_canon))
-        {
-            let mut cur = ctx
-                .ws_canon_path
-                .clone()
-                .unwrap_or_else(|| ctx.ws_root.to_path_buf());
-            let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-            for seg in &parts[..parts.len().saturating_sub(1)] {
-                cur.push(seg);
-                let meta = fs::symlink_metadata(&cur)
-                    .map_err(|_| "ScriptPath ancestor directory is unreadable".to_string())?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err("ScriptPath contains a forbidden symlink ancestor".to_string());
-                }
+        else {
+            return Err("ScriptPath escapes authorized workspace scope".to_string());
+        };
+        let mut cur = ctx
+            .ws_canon_path
+            .clone()
+            .unwrap_or_else(|| ctx.ws_root.to_path_buf());
+        let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+        for seg in &parts[..parts.len().saturating_sub(1)] {
+            cur.push(seg);
+            let meta = fs::symlink_metadata(&cur)
+                .map_err(|_| "ScriptPath ancestor directory is unreadable".to_string())?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("ScriptPath contains a forbidden symlink ancestor".to_string());
             }
         }
     }
@@ -376,117 +377,37 @@ fn read_verified_workflow_script_nofollow(
     if in_agy_scratch && meta.uid() != current_euid() {
         return Err("Antigravity scratch ScriptPath UID mismatch".to_string());
     }
-    if meta.len() > MAX_WORKFLOW_SCRIPT_BYTES {
-        return Err(format!(
-            "ScriptPath exceeds {} KiB inspection cap",
-            MAX_WORKFLOW_SCRIPT_BYTES / 1024
-        ));
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_WORKFLOW_SCRIPT_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("failed reading ScriptPath contents: {e}"))?;
-    if bytes.len() as u64 > MAX_WORKFLOW_SCRIPT_BYTES {
-        return Err(format!(
-            "ScriptPath exceeds {} KiB inspection cap",
-            MAX_WORKFLOW_SCRIPT_BYTES / 1024
-        ));
-    }
-    String::from_utf8(bytes)
-        .map_err(|_| "ScriptPath must be valid UTF-8 source text".to_string())
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Narrow inline-script check for `run_workflow` / `Workflow` `Script` payloads
+/// (`ADR-20261228-A1E4E5` §1.6): blocks inline suppressions and direct Tier-1B/2B secret literals
+/// without scraping quoted Tier-1A paths or host-language `cortex`/`git` prose.
 fn inspect_workflow_code(
     code: &str,
     tool_name: &str,
     ctx: &PathContext<'_>,
     initial_cwd_rel: Option<&[String]>,
-    ws_canon: &str,
-    home_roots: &[String],
-    cortex_home_opt: Option<&Path>,
-    candidates: &mut Vec<Tier2Candidate>,
 ) -> Option<PreToolUseDecision> {
     if contains_inline_suppression_comment(code) {
         return Some(deny_suppression());
     }
-    if let Some(gov) = scan_host_inline_script_governance(code) {
-        return Some(PreToolUseDecision::deny_with_diag(
-            gov.rule_id,
-            gov.matched_token,
-            with_rule_prefix(gov.rule_id, &gov.reason),
-        ));
-    }
-    for hit in scan_workflow_script_paths_with_cwd(code, ctx, initial_cwd_rel, false) {
+    if let Some(hit) = scan_workflow_script_paths_with_cwd(code, ctx, initial_cwd_rel, false)
+        .into_iter()
+        .next()
+    {
         let shown = truncate_token(&hit.matched_token);
-        if let Some(reason_tag) = hit.non_grantable_reason {
-            // Allow normal Tier-2B single-file reads to classify via `classify_protected_candidate`,
-            // while failing closed on Tier-1, link ops, and inline-script protected targets.
-            if reason_tag == "link_op_forbidden" {
-                return Some(deny_tier1_invariant(
-                    "guard.workflow.script-target",
-                    &hit.matched_token,
-                    &format!("workflow script performs forbidden link op on `{shown}`"),
-                ));
-            }
-            if let Some(dec) = classify_protected_candidate_pub(
-                &hit.matched_token,
-                "guard.workflow.script-target",
-                if hit.intent == ScanIntent::ReadOnly {
-                    GrantCapability::FsRead
-                } else {
-                    GrantCapability::FsWrite
-                },
-                hit.is_dir_target,
-                ctx,
-                ws_canon,
-                home_roots,
-                cortex_home_opt,
-                candidates,
-            ) {
-                return Some(dec);
-            }
-            // Inline scripts cannot consume workspace grants cleanly — fail closed!
-            return Some(deny_tier1_invariant(
-                "guard.workflow.script-target",
-                &hit.matched_token,
-                &format!("workflow `{tool_name}` script targets protected path `{shown}`"),
-            ));
-        }
-        if let Some(dec) = classify_protected_candidate_pub(
-            &hit.matched_token,
+        return Some(deny_tier1_invariant(
             "guard.workflow.script-target",
-            GrantCapability::FsWrite,
-            hit.is_dir_target,
-            ctx,
-            ws_canon,
-            home_roots,
-            cortex_home_opt,
-            candidates,
-        ) {
-            return Some(dec);
-        }
-    }
-    let git_eval = scan_workflow_script_git(code, ctx);
-    if let Some(blk) = git_eval.blocked {
-        let shown = truncate_token(&blk.matched_token);
-        return Some(PreToolUseDecision::deny_with_diag(
-            blk.rule_id,
-            Some(blk.matched_token),
-            format!(
-                "POLICY_TAMPER_DETECTED: [rule={}] TIER1_CORTEX_INVARIANT (NON_GRANTABLE_INVARIANT): '{}' {}. Do NOT attempt workarounds; ask the human user to run the command in their terminal.",
-                blk.rule_id, shown, blk.reason
-            ),
+            &hit.matched_token,
+            &format!("workflow `{tool_name}` script targets secret path `{shown}`"),
         ));
     }
-    collect_workflow_script_shell_phase1_pub(
-        code, tool_name, ctx, initial_cwd_rel, is_cwd_rel_tainted(initial_cwd_rel, ctx), ws_canon,
-        home_roots, cortex_home_opt, candidates,
-    )
+    None
 }
 
-/// Fail-closed `run_workflow` / `Workflow` evaluator inspecting inline `Script`, `Cwd`,
-/// `O_NOFOLLOW`-verified `ScriptPath` file contents (`<= 256 KiB`), and remaining structured fields.
+/// Fail-closed `run_workflow` / `Workflow` evaluator inspecting inline `Script` secrets and
+/// suppressions, `Cwd`, `O_NOFOLLOW`-verified `ScriptPath` path scope, and remaining structured fields.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_run_workflow_tool(
     harness_opt: Option<HarnessId>,
@@ -573,58 +494,34 @@ pub(crate) fn evaluate_run_workflow_tool(
         }
     };
     if let Some(script) = script_opt
-        && let Some(dec) = inspect_workflow_code(
-            script,
-            tool_name,
-            ctx,
-            top_cwd_rel.as_deref(),
-            ws_canon,
-            home_roots,
-            cortex_home_opt,
-            candidates,
-        )
+        && let Some(dec) = inspect_workflow_code(script, tool_name, ctx, top_cwd_rel.as_deref())
     {
         return Some(dec);
     }
 
-    // 3. Validate and read `ScriptPath` strictly with `O_NOFOLLOW | O_NONBLOCK` (`<= 256 KiB`),
-    //    then run the identical scanners over its contents.
+    // 3. Validate `ScriptPath` strictly with `O_NOFOLLOW | O_NONBLOCK` against Tier-1/2B paths,
+    //    symlinks, and workspace confinement without scraping script bodies on disk.
     let script_path_opt = match get_unique_str_norm(map, &["scriptpath"]) {
         Ok(opt) => opt.map(str::trim).filter(|s| !s.is_empty()),
         Err(msg) => {
             return Some(deny_tier1_invariant("guard.workflow.invalid-args", tool_name, msg));
         }
     };
-    if let Some(script_path) = script_path_opt {
-        let content = match read_verified_workflow_script_nofollow(
+    if let Some(script_path) = script_path_opt
+        && let Err(reason) = validate_verified_workflow_script_path_nofollow(
             script_path,
             &effective_cwd,
             harness_opt,
             payload,
             ctx,
             ws_canon,
-        ) {
-            Ok(c) => c,
-            Err(reason) => {
-                return Some(deny_tier1_invariant(
-                    "guard.workflow.script-path",
-                    script_path,
-                    &reason,
-                ));
-            }
-        };
-        if let Some(dec) = inspect_workflow_code(
-            &content,
-            tool_name,
-            ctx,
-            top_cwd_rel.as_deref(),
-            ws_canon,
-            home_roots,
-            cortex_home_opt,
-            candidates,
-        ) {
-            return Some(dec);
-        }
+        )
+    {
+        return Some(deny_tier1_invariant(
+            "guard.workflow.script-path",
+            script_path,
+            &reason,
+        ));
     }
 
     // 4. Recursively scan `Args` and any remaining structured fields (e.g. `steps`, `run`, `command`,

@@ -1,42 +1,53 @@
 //! Unified single-pass shell target, `$HOME` env-ref, and inline-suppression scanner over
-//! [`super::cmd_classifier::CommandCursor`] and [`crate::harnesses::path_policy::PathContext`].
+//! [`super::cmd_classifier::CommandCursor`] and [`crate::harnesses::path_policy::PathContext`]
+//! (`ADR-0020`, `ADR-20261228-A1E4E5`).
 
 #![forbid(unsafe_code)]
 
 use super::MAX_SHELL_SCAN_DEPTH;
 use super::cmd_classifier::{
-    ArgRole, CmdMeta, CommandCursor, cmd_base_lower, extract_sed_exec_commands, is_awk_cmd,
-    is_bypass_interpreter, is_inline_code_interpreter, is_python_cmd, is_sed_cmd,
-    is_shell_interpreter, summarize_commands,
+    ArgRole, CmdMeta, CommandCursor, cmd_base_lower, is_awk_cmd, is_ps_dispatch_cmd,
+    is_python_cmd, is_sed_cmd, is_shell_dispatch_cmd, summarize_commands,
 };
-use super::cmd_flag_rules::parse_env_chdir_arg;
-use super::cortex_cli_policy::{CortexRoScanMode, check_cortex_ro_confined_arg, classify_cortex_cmd_for_scan};
-use super::deobfuscate::{collapse_script_string_concats, expand_ifs_splits, is_exec_env_var};
+use super::cmd_flag_rules::{
+    awk_script_has_write_or_pipe_redir, extract_sed_script_file_targets, is_strict_ro_sed_script,
+    parse_env_chdir_arg,
+};
+use super::cortex_cli_policy::{
+    CortexRoScanMode, check_cortex_ro_confined_arg, classify_cortex_cmd_for_scan,
+};
 use super::governance_bypass::outer_cmd_subst_span;
 use super::home_env::{
-    HomeEnvMatch, detect_script_home_env_access, has_inner_shell_delims, is_http_url,
-    is_ignorable_script_root_or_escape, is_safe_dev_env_assign, looks_like_shell_path, match_home_env,
-    match_home_env_classified, strip_file_uri,
+    HomeEnvMatch, has_inner_shell_delims, is_http_url, is_ignorable_script_root_or_escape,
+    is_safe_dev_env_assign, looks_like_shell_path, match_home_env, match_home_env_classified,
+    normalize_home_env_token, strip_file_uri,
 };
 use super::payload_and_patch::contains_inline_suppression_comment;
-use super::powershell::PwshWorkdirTracker;
+use super::record_var_assign;
+use super::secret_globs::is_exec_env_var;
 use super::shell_cwd::{
     PendingCwdOp, ShellCwdState, SingleHit, check_single, check_word_hits,
-    is_ancestor_destructive_cmd, is_rfc3986_uri_prefix, push_unique_hit,
-    script_contains_destructive_dir_op,
+    is_ancestor_destructive_cmd, push_unique_hit,
 };
-use super::shell_lexer::{ParsedShell, ShellWord, parse_shell_command};
+use super::shell_lexer::{ParsedShell, ShellWord, parse_shell_command, parse_shell_command_ps};
 use super::shell_quotes::{extract_unquoted_heredoc_substs, scan_command_subtokens};
-use super::wrappers::{
-    check_workspace_root_sweep, collect_combined_emitter_streams, decode_printf_escapes,
-    heredoc_is_executed_or_written,
+use super::wrappers::check_workspace_root_sweep;
+use crate::harnesses::path_namei::{
+    normalize_lexical_abs, normalize_lexical_rel, resolve_kernel_abs_preserving_tail,
 };
 use crate::harnesses::path_policy::{
     PathContext, is_allowed_read_only_skill_path_ctx, is_allowed_skill_validator_script_ctx,
-    is_bare_backslash_escape, is_secret_or_external_path_ctx,
+    is_bare_backslash_escape, is_other_user_tilde_path, is_secret_segments, is_windows_drive_path,
 };
+use cortex_core::grants::tiers::{
+    classify_canonical_path_for_op, classify_home_rel_segments_for_op, is_tier1b_any_depth,
+    is_tier2b_any_depth,
+};
+use cortex_core::grants::{GrantTier, OperationKind, strip_path_prefix_ci};
+use cortex_core::path_policy_glob::RepoPathPolicy;
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::fs;
 use std::path::Path;
 
 pub(crate) const MAX_SHELL_TARGET_HITS: usize = 64;
@@ -105,17 +116,71 @@ impl ShellScanOutcome {
     }
 
     fn set_home(&mut self, pat: String) {
-        if self.home_env_hit.is_none() { self.home_env_hit = Some(pat); }
+        if self.home_env_hit.is_none() {
+            self.home_env_hit = Some(pat);
+        }
     }
 }
 
-fn check_inline_script_single(
-    cand: &str,
-    ancestor_guard: bool,
+fn is_inline_secret_tier(tier: GrantTier) -> bool {
+    matches!(tier, GrantTier::Tier1CortexInvariant | GrantTier::Tier2SensitiveBreakGlass)
+}
+
+fn check_inline_home_rel_secret(rel: &str, hands_off: &RepoPathPolicy) -> bool {
+    let Some(segs) = normalize_lexical_rel(rel) else {
+        return true;
+    };
+    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    !refs.is_empty()
+        && (is_secret_segments(&refs)
+            || is_inline_secret_tier(classify_home_rel_segments_for_op(
+                &refs,
+                hands_off,
+                OperationKind::Read,
+            )))
+}
+
+fn check_inline_abs_secret(
+    abs_lex: &str,
+    ctx: &PathContext<'_>,
+    hands_off: &RepoPathPolicy,
+) -> bool {
+    let ws_canon = ctx.ws_resolved();
+    let ws_for_lex = if strip_path_prefix_ci(abs_lex, &ws_canon).is_some() {
+        ws_canon.as_str()
+    } else {
+        ctx.ws_lex.as_str()
+    };
+    if is_inline_secret_tier(classify_canonical_path_for_op(
+        abs_lex,
+        ws_for_lex,
+        &ctx.home_roots,
+        &ctx.cortex_home_roots,
+        &[],
+        hands_off,
+        OperationKind::Read,
+    )) {
+        return true;
+    }
+    resolve_kernel_abs_preserving_tail(abs_lex).is_some_and(|canon| {
+        is_inline_secret_tier(classify_canonical_path_for_op(
+            &canon,
+            &ws_canon,
+            &ctx.home_roots,
+            &ctx.cortex_home_roots,
+            &[],
+            hands_off,
+            OperationKind::Read,
+        ))
+    })
+}
+
+fn check_inline_script_secret_token(
+    raw: &str,
     cwd: &ShellCwdState,
     ctx: &PathContext<'_>,
-) -> Option<SingleHit> {
-    let trimmed = cand.trim();
+) -> Option<String> {
+    let trimmed = raw.trim();
     if trimmed.is_empty()
         || matches!(trimmed, "/" | "//")
         || is_http_url(trimmed)
@@ -128,212 +193,118 @@ fn check_inline_script_single(
     if is_ignorable_script_root_or_escape(norm, ctx) {
         return None;
     }
-    check_single(norm, false, ScanIntent::WriteOrExec, false, ancestor_guard, cwd, ctx)
-}
-
-fn check_inline_script_val(
-    val: &str,
-    ancestor_guard: bool,
-    cwd: &ShellCwdState,
-    ctx: &PathContext<'_>,
-) -> Option<SingleHit> {
-    if val.is_empty() || is_http_url(val) {
-        return None;
-    }
-    if let Some(hit) = check_inline_script_single(val, ancestor_guard, cwd, ctx) {
-        return Some(hit);
-    }
-    if let Some(a) = val.strip_prefix('@').or_else(|| val.strip_prefix('<'))
-        && let Some(hit) = check_inline_script_single(a, ancestor_guard, cwd, ctx)
+    let hands_off = RepoPathPolicy::empty();
+    let env_norm = normalize_home_env_token(norm);
+    if env_norm == "$cortex_home"
+        || env_norm == "${cortex_home}"
+        || env_norm.starts_with("$cortex_home/")
+        || env_norm.starts_with("${cortex_home}/")
     {
-        return Some(hit);
+        return Some(norm.to_string());
     }
-    if let Some((_, rhs)) = val.split_once('=')
-        && let Some(hit) = check_inline_script_val(rhs, ancestor_guard, cwd, ctx)
+    if let Some(rest) = env_norm
+        .strip_prefix("$home/")
+        .or_else(|| env_norm.strip_prefix("${home}/"))
     {
-        return Some(hit);
+        return (!is_allowed_read_only_skill_path_ctx(norm, ctx)
+            && check_inline_home_rel_secret(rest, &hands_off))
+        .then(|| norm.to_string());
     }
-    if let Some((lhs, rhs)) = val.split_once(':')
-        && !rhs.is_empty()
-        && !is_rfc3986_uri_prefix(lhs, rhs)
+    if let Some(rest) = env_norm
+        .strip_prefix("$xdg_config_home/")
+        .or_else(|| env_norm.strip_prefix("${xdg_config_home}/"))
     {
-        if let Some(hit) = check_inline_script_single(rhs, ancestor_guard, cwd, ctx) {
-            return Some(hit);
+        return check_inline_home_rel_secret(&format!(".config/{rest}"), &hands_off)
+            .then(|| norm.to_string());
+    }
+    if norm.starts_with("\\\\") || is_windows_drive_path(norm) {
+        return Some(norm.to_string());
+    }
+    let slash_norm = norm.replace('\\', "/");
+    if slash_norm.contains('/') && is_other_user_tilde_path(&slash_norm) {
+        return Some(norm.to_string());
+    }
+    if let Some(after) = slash_norm.strip_prefix("~/") {
+        return (!is_allowed_read_only_skill_path_ctx(norm, ctx)
+            && check_inline_home_rel_secret(after, &hands_off))
+        .then(|| norm.to_string());
+    }
+    if slash_norm.starts_with('/') {
+        if is_allowed_read_only_skill_path_ctx(norm, ctx) {
+            return None;
         }
-        if let Some((_, tail)) = rhs.rsplit_once(':')
-            && !tail.is_empty()
-            && let Some(hit) = check_inline_script_single(tail, ancestor_guard, cwd, ctx)
-        {
-            return Some(hit);
+        let abs_lex = normalize_lexical_abs(&slash_norm);
+        return check_inline_abs_secret(&abs_lex, ctx, &hands_off).then(|| norm.to_string());
+    }
+    if cwd.cwd_home
+        && !norm.starts_with('-')
+        && (looks_like_shell_path(norm) || norm.contains('.'))
+        && check_inline_home_rel_secret(norm.trim_start_matches("./"), &hands_off)
+    {
+        return Some(norm.to_string());
+    }
+    let rebased = if !cwd.cwd_tainted && !cwd.cwd_home {
+        cwd.rebase_rel(&slash_norm).unwrap_or_else(|| slash_norm.clone())
+    } else {
+        slash_norm.clone()
+    };
+    for cand in [rebased.as_str(), slash_norm.as_str()] {
+        let segs: Vec<&str> = cand.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+        if is_secret_segments(&segs) || is_tier1b_any_depth(&segs) || is_tier2b_any_depth(&segs) {
+            return Some(norm.to_string());
         }
     }
-    if let Some((_, rhs)) = val.rsplit_once('@')
-        && !rhs.is_empty()
-        && let Some(hit) = check_inline_script_single(rhs, ancestor_guard, cwd, ctx)
-    {
-        return Some(hit);
+    if rebased.contains("..") {
+        if rebased.split('/').any(|s| !matches!(s, "" | "." | "..")) {
+            let abs_lex =
+                normalize_lexical_abs(&ctx.ws_root.join(&rebased).to_string_lossy().replace('\\', "/"));
+            if check_inline_abs_secret(&abs_lex, ctx, &hands_off) {
+                return Some(norm.to_string());
+            }
+        }
+    } else if !rebased.starts_with('-') {
+        let candidate = ctx.ws_root.join(&rebased);
+        let exists = if rebased.contains('/') || looks_like_shell_path(&rebased) {
+            fs::symlink_metadata(&candidate).is_ok() || fs::metadata(&candidate).is_ok()
+        } else {
+            fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink())
+        };
+        if exists {
+            let cand_abs = normalize_lexical_abs(&candidate.to_string_lossy().replace('\\', "/"));
+            if check_inline_abs_secret(&cand_abs, ctx, &hands_off) {
+                return Some(norm.to_string());
+            }
+        }
     }
     None
 }
 
-fn check_inline_script_subtoken(
-    tok: &str,
-    ancestor_guard: bool,
-    cwd: &ShellCwdState,
-    ctx: &PathContext<'_>,
-) -> Option<SingleHit> {
-    if tok.is_empty() || is_http_url(tok) {
-        return None;
-    }
-    if tok.starts_with("--") {
-        return tok
-            .split_once('=')
-            .and_then(|(_, v)| check_inline_script_val(v, ancestor_guard, cwd, ctx));
-    }
-    if let Some(after_dash) = tok.strip_prefix('-') {
-        let bytes = after_dash.as_bytes();
-        for k in 1..bytes.len() {
-            if !bytes[k - 1].is_ascii_alphanumeric() {
-                break;
-            }
-            if let Some(hit) = check_inline_script_val(&after_dash[k..], ancestor_guard, cwd, ctx) {
-                return Some(hit);
-            }
-        }
-        return None;
-    }
-    check_inline_script_val(tok, ancestor_guard, cwd, ctx)
-}
-
-fn script_contains_link_op(text: &str) -> bool {
-    let compact: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let lower = compact.to_ascii_lowercase();
-    [
-        "os.link",
-        "os.symlink",
-        "fs.linksync",
-        "fs.symlinksync",
-        ".linksync",
-        ".symlinksync",
-        "linksync(",
-        "symlinksync(",
-        "fs.promises.link",
-        "fs.promises.symlink",
-        "fspromises.link",
-        "fspromises.symlink",
-        ".symlink_to",
-        ".hardlink_to",
-    ]
-    .iter()
-    .any(|pat| lower.contains(pat))
-}
-
-fn scan_inline_script_paths(
+/// Narrow secret-only inline-script guardrail (`ADR-20261228-A1E4E5` §1.6): flags only direct
+/// Tier-1B/2B secret path literals (`.env*` excl. templates, `~/.ssh`, `~/.aws`, `~/.cortex`,
+/// `$CORTEX_HOME`, `*.pem`, `*.key`, `ws_cap.token`, etc.) and never tags quoted Tier-1A paths
+/// or ordinary workspace paths as `WriteOrExec`.
+fn scan_inline_script_secrets(
     script: &str,
-    raw: Option<&str>,
     cwd: &ShellCwdState,
-    link_op_tainted: bool,
     ctx: &PathContext<'_>,
 ) -> Vec<ShellTargetHit> {
-    let collapsed = collapse_script_string_concats(script);
-    let collapsed_raw = raw.filter(|r| *r != script).and_then(collapse_script_string_concats);
-    let link_op = link_op_tainted
-        || script_contains_link_op(script)
-        || raw.is_some_and(script_contains_link_op)
-        || collapsed.as_deref().is_some_and(script_contains_link_op)
-        || collapsed_raw.as_deref().is_some_and(script_contains_link_op);
-    let destructive_dir_op = script_contains_destructive_dir_op(script)
-        || raw.is_some_and(script_contains_destructive_dir_op)
-        || collapsed.as_deref().is_some_and(script_contains_destructive_dir_op)
-        || collapsed_raw.as_deref().is_some_and(script_contains_destructive_dir_op);
-    let reason = Some(if link_op { "link_op_forbidden" } else { "inline_script" });
     let mut hits = Vec::new();
-    let texts = std::iter::once(script)
-        .chain(raw.filter(|r| *r != script))
-        .chain(collapsed.as_deref())
-        .chain(collapsed_raw.as_deref());
-    for text in texts {
-        if let Some(env_pat) = detect_script_home_env_access(text) {
+    for (sub, _) in scan_command_subtokens(script) {
+        if let Some(tok) = check_inline_script_secret_token(&sub, cwd, ctx) {
             push_unique_hit(
                 &mut hits,
                 ShellTargetHit {
                     rule_id: "guard.shell.protected-target",
-                    matched_token: env_pat,
-                    intent: ScanIntent::WriteOrExec,
-                    non_grantable_reason: reason,
+                    matched_token: tok,
+                    intent: ScanIntent::ReadOnly,
+                    non_grantable_reason: Some("inline_script"),
                     is_dir_target: false,
                 },
             );
         }
-        for (sub, _) in scan_command_subtokens(text) {
-            if matches!(sub.as_str(), "/" | "//")
-                || is_http_url(&sub)
-                || is_bare_backslash_escape(&sub)
-            {
-                continue;
-            }
-            let norm = strip_file_uri(&sub);
-            if is_ignorable_script_root_or_escape(norm, ctx) { continue; }
-            if cwd.cwd_home
-                && !norm.starts_with(['-', '/'])
-                && !is_bare_backslash_escape(norm)
-                && (looks_like_shell_path(norm) || norm.contains('.'))
-            {
-                let rel = format!("~/{}", norm.trim_start_matches("./"));
-                if is_secret_or_external_path_ctx(&rel, ctx) {
-                    push_unique_hit(
-                        &mut hits,
-                        ShellTargetHit {
-                            rule_id: "guard.shell.protected-target",
-                            matched_token: norm.to_string(),
-                            intent: ScanIntent::WriteOrExec,
-                            non_grantable_reason: reason,
-                            is_dir_target: false,
-                        },
-                    );
-                }
-            }
-            if let Some(hit) = check_inline_script_subtoken(&sub, destructive_dir_op, cwd, ctx) {
-                let shell_hit = match hit {
-                    SingleHit::Protected(tok) => ShellTargetHit {
-                        rule_id: "guard.shell.protected-target",
-                        matched_token: tok,
-                        intent: ScanIntent::WriteOrExec,
-                        non_grantable_reason: reason,
-                        is_dir_target: false,
-                    },
-                    SingleHit::ProtectedAncestor(tok) => ShellTargetHit {
-                        rule_id: "guard.shell.protected-ancestor",
-                        matched_token: tok,
-                        intent: ScanIntent::WriteOrExec,
-                        non_grantable_reason: Some(if link_op {
-                            "link_op_forbidden"
-                        } else {
-                            "protected_ancestor"
-                        }),
-                        is_dir_target: true,
-                    },
-                };
-                push_unique_hit(&mut hits, shell_hit);
-            }
-        }
-    }
-    if hits.is_empty() && cwd.cwd_tainted {
-        push_unique_hit(
-            &mut hits,
-            ShellTargetHit {
-                rule_id: "guard.shell.tainted-cwd",
-                matched_token: "<inline-script-tainted-cwd>".to_string(),
-                intent: ScanIntent::WriteOrExec,
-                non_grantable_reason: Some("tainted_cwd"),
-                is_dir_target: false,
-            },
-        );
     }
     hits
 }
-
-use super::{merge_shadowed, record_var_assign};
 
 fn is_safe_validator_pipe_filter(base: &str) -> bool {
     matches!(
@@ -363,12 +334,11 @@ fn safe_validator_script_word_idx(
     parsed: &ParsedShell,
     metas: &[CmdMeta],
     cmd_idx: usize,
-    shadowed: &[String],
     ctx: &PathContext<'_>,
 ) -> Option<usize> {
     let meta = metas.get(cmd_idx)?;
     let base = meta.cmd_base.as_deref()?;
-    if !is_safe_validator_interp(base) || shadowed.iter().any(|s| s == base) {
+    if !is_safe_validator_interp(base) {
         return None;
     }
     if meta.has_file_redir || meta.has_heredoc {
@@ -393,7 +363,11 @@ fn safe_validator_script_word_idx(
             continue;
         }
         if w.is_cmd_pos {
-            if w.had_cmd_subst || w.has_unquoted_glob || w.has_unquoted_brace || !w.nested_cmds.is_empty() {
+            if w.had_cmd_subst
+                || w.has_unquoted_glob
+                || w.has_unquoted_brace
+                || !w.nested_cmds.is_empty()
+            {
                 return None;
             }
             cmd_word_ok = true;
@@ -432,11 +406,7 @@ fn safe_validator_script_word_idx(
             }
             let om = metas.get(other_idx)?;
             let ob = om.cmd_base.as_deref()?;
-            if !is_safe_validator_pipe_filter(ob)
-                || om.has_file_redir
-                || om.has_heredoc
-                || shadowed.iter().any(|s| s == ob)
-            {
+            if !is_safe_validator_pipe_filter(ob) || om.has_file_redir || om.has_heredoc {
                 return None;
             }
         }
@@ -459,11 +429,10 @@ fn safe_validator_script_word_idx(
 struct ShellScanCtx<'a, 'b> {
     ctx: &'a PathContext<'a>,
     depth: usize,
+    ps_mode: bool,
     has_config_env: bool,
     link_op_tainted: bool,
     cwd: &'b mut ShellCwdState,
-    shadowed: &'b mut Vec<String>,
-    eval_tainted: &'b mut bool,
     vars: &'b mut HashMap<String, String>,
     out: &'b mut ShellScanOutcome,
 }
@@ -479,7 +448,6 @@ struct ShellLoopState {
     cmd_cwd_override: Option<ShellCwdState>,
     env_expect_chdir: bool,
     env_saw_dd: bool,
-    pwsh_wd: PwshWorkdirTracker,
     record_heredoc_cwds: bool,
     cmd_cwds: HashMap<usize, ShellCwdState>,
 }
@@ -505,7 +473,6 @@ impl ShellLoopState {
             cmd_cwd_override: None,
             env_expect_chdir: false,
             env_saw_dd: false,
-            pwsh_wd: PwshWorkdirTracker::default(),
             record_heredoc_cwds: !parsed.heredoc_bodies.is_empty(),
             cmd_cwds: HashMap::new(),
         }
@@ -514,44 +481,137 @@ impl ShellLoopState {
 
 impl ShellScanCtx<'_, '_> {
     fn recurse_child(&mut self, code: &str, strict: bool, cwd_in: &ShellCwdState, link_op_in: bool) {
+        self.recurse_child_mode(code, self.ps_mode, strict, cwd_in, link_op_in);
+    }
+
+    fn recurse_child_mode(
+        &mut self,
+        code: &str,
+        ps_mode: bool,
+        strict: bool,
+        cwd_in: &ShellCwdState,
+        link_op_in: bool,
+    ) {
+        let parsed = if ps_mode { parse_shell_command_ps(code) } else { parse_shell_command(code) };
+        self.recurse_child_parsed(&parsed, strict, cwd_in, link_op_in);
+    }
+
+    fn recurse_child_parsed(
+        &mut self,
+        parsed: &ParsedShell,
+        strict: bool,
+        cwd_in: &ShellCwdState,
+        link_op_in: bool,
+    ) {
         if self.depth >= MAX_SHELL_SCAN_DEPTH {
-            self.out.push_target("guard.shell.max-depth-exceeded", "max-depth".to_string(), ScanIntent::WriteOrExec, Some("max_depth_exceeded"));
+            return;
+        }
+        let mut ch = cwd_in.clone();
+        let mut vs = self.vars.clone();
+        scan_inner(
+            parsed,
+            self.ctx,
+            self.depth + 1,
+            strict,
+            &mut ch,
+            link_op_in,
+            &mut vs,
+            self.out,
+        );
+    }
+
+    fn scan_xargs_stdin_tokens(
+        &mut self,
+        text: &str,
+        meta: &CmdMeta,
+        eff_cwd: &ShellCwdState,
+        link_op: bool,
+    ) {
+        let is_ro = meta.has_xargs
+            && !meta.pipe_has_xargs
+            && matches!(
+                meta.cmd_base.as_deref(),
+                Some("cat" | "head" | "tail" | "wc" | "stat" | "file" | "ls" | "grep" | "rg")
+            );
+        let ancestor_guard = !is_ro
+            && (is_ancestor_destructive_cmd(meta.cmd_base.as_deref(), meta) || meta.pipe_has_xargs);
+        let intent = if is_ro { ScanIntent::ReadOnly } else { ScanIntent::WriteOrExec };
+        let non_grant = link_op.then_some("link_op_forbidden");
+        for (sub, _) in scan_command_subtokens(text) {
+            if is_http_url(&sub) {
+                continue;
+            }
+            match check_single(&sub, false, intent, true, ancestor_guard, eff_cwd, self.ctx) {
+                Some(SingleHit::Protected(tok)) => {
+                    self.out.push_target("guard.shell.protected-target", tok, intent, non_grant);
+                }
+                Some(SingleHit::ProtectedAncestor(tok)) => {
+                    self.out.push_target(
+                        "guard.shell.protected-ancestor",
+                        tok,
+                        ScanIntent::WriteOrExec,
+                        Some("protected_ancestor"),
+                    );
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn scan_script_write_targets(
+        &mut self,
+        code: &str,
+        is_sed: bool,
+        eff_cwd: &ShellCwdState,
+        link_op: bool,
+    ) {
+        let non_grant = link_op.then_some("link_op_forbidden");
+        let tokens: Vec<String> = if is_sed {
+            extract_sed_script_file_targets(code)
         } else {
-            let mut ch = cwd_in.clone();
-            let mut sh = self.shadowed.clone();
-            let mut et = *self.eval_tainted;
-            let mut vs = self.vars.clone();
-            scan_inner(&parse_shell_command(code), self.ctx, self.depth + 1, strict, &mut ch, &mut sh, &mut et, link_op_in, &mut vs, self.out);
-            for norm in [
-                super::powershell_norm::normalize_powershell_command(code),
-                super::powershell_norm::expand_powershell_whitespace_escapes(code),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let mut norm_et = *self.eval_tainted;
-                scan_inner(
-                    &parse_shell_command(&norm),
-                    self.ctx,
-                    self.depth + 1,
-                    false,
-                    &mut cwd_in.clone(),
-                    &mut self.shadowed.clone(),
-                    &mut norm_et,
-                    link_op_in,
-                    &mut self.vars.clone(),
-                    self.out,
-                );
+            scan_command_subtokens(code).into_iter().map(|(s, _)| s).collect()
+        };
+        for sub in tokens {
+            if is_http_url(&sub) {
+                continue;
+            }
+            match check_single(&sub, false, ScanIntent::WriteOrExec, false, false, eff_cwd, self.ctx) {
+                Some(SingleHit::Protected(tok)) => {
+                    self.out.push_target(
+                        "guard.shell.protected-target",
+                        tok,
+                        ScanIntent::WriteOrExec,
+                        non_grant,
+                    );
+                }
+                Some(SingleHit::ProtectedAncestor(tok)) => {
+                    self.out.push_target(
+                        "guard.shell.protected-ancestor",
+                        tok,
+                        ScanIntent::WriteOrExec,
+                        Some("protected_ancestor"),
+                    );
+                }
+                None => {}
             }
         }
     }
 
     fn recurse_in_place(&mut self, code: &str, strict: bool) {
         if self.depth >= MAX_SHELL_SCAN_DEPTH {
-            self.out.push_target("guard.shell.max-depth-exceeded", "max-depth".to_string(), ScanIntent::WriteOrExec, Some("max_depth_exceeded"));
-        } else {
-            scan_inner(&parse_shell_command(code), self.ctx, self.depth + 1, strict, self.cwd, self.shadowed, self.eval_tainted, self.link_op_tainted, self.vars, self.out);
+            return;
         }
+        let parsed = if self.ps_mode { parse_shell_command_ps(code) } else { parse_shell_command(code) };
+        scan_inner(
+            &parsed,
+            self.ctx,
+            self.depth + 1,
+            strict,
+            self.cwd,
+            self.link_op_tainted,
+            self.vars,
+            self.out,
+        );
     }
 
     fn check_env_rhs(&mut self, tok: &str, cwd_in: &ShellCwdState, link_op_in: bool) {
@@ -593,12 +653,15 @@ impl ShellScanCtx<'_, '_> {
         if let Some(m) = match_home_env_classified(text, false) {
             match m {
                 HomeEnvMatch::Tier1Invariant(p) => self.out.set_home(p),
-                HomeEnvMatch::Tier2BExpandable { expanded_tilde, is_dir_hint, matched_pat } => {
+                HomeEnvMatch::Tier2BExpandable {
+                    expanded_tilde,
+                    is_dir_hint,
+                    matched_pat,
+                } => {
                     if self.ctx.home_dir.is_some()
                         && !word.has_unquoted_glob
                         && !word.has_unquoted_brace
                         && !word.had_cmd_subst
-                        && !*self.eval_tainted
                         && !word_link_op
                     {
                         self.out.push_hit(ShellTargetHit {
@@ -616,42 +679,45 @@ impl ShellScanCtx<'_, '_> {
         }
     }
 
-    fn flush_cmd_boundary(
-        &mut self,
-        parsed: &ParsedShell,
-        metas: &[super::cmd_classifier::CmdMeta],
-        st: &mut ShellLoopState,
-        next_cmd_idx: usize,
-    ) {
+    fn flush_pending_cmd_actions(&mut self, metas: &[CmdMeta], st: &mut ShellLoopState) {
         if st.cursor.cd_targets_home() && !st.pending_cwd.saw_cd_dash() {
             self.cwd.enter_home();
             self.out.push_target(
                 "guard.shell.protected-target",
                 "~".to_string(),
                 ScanIntent::WriteOrExec,
-                if *self.eval_tainted { Some("eval_tainted") } else { None },
+                None,
             );
         }
         st.pending_cwd.apply(self.cwd, self.vars, self.ctx);
         if !st.cursor.pwsh_cmd_args.is_empty() {
             let j = std::mem::take(&mut st.cursor.pwsh_cmd_args).join(" ");
             let eff = st.cmd_cwd_override.as_ref().unwrap_or(self.cwd).clone();
-            self.recurse_child(&j, !j.contains('`'), &eff, self.link_op_tainted);
+            self.recurse_child_mode(&j, true, true, &eff, self.link_op_tainted);
+        }
+        if let Some(j) = st.cursor.take_joined_pipe_shell_args() {
+            let eff = st.cmd_cwd_override.as_ref().unwrap_or(self.cwd).clone();
+            let ps = metas
+                .get(st.cursor.current_cmd_idx)
+                .is_some_and(|m| m.uses_ps_mode(self.ps_mode));
+            self.recurse_child_mode(&j, ps, true, &eff, self.link_op_tainted);
         }
         st.cmd_cwd_override = None;
         (st.env_expect_chdir, st.env_saw_dd) = (false, false);
-        st.pwsh_wd.reset();
         if !st.cursor.eval_args.is_empty() {
-            let joined = st.cursor.eval_args.join(" ");
-            st.cursor.eval_args.clear();
-            *self.eval_tainted = true;
+            let joined = std::mem::take(&mut st.cursor.eval_args).join(" ");
             self.recurse_in_place(&joined, true);
         }
-        if !st.cursor.shadow_args.is_empty() {
-            let joined = st.cursor.shadow_args.join(" ");
-            st.cursor.shadow_args.clear();
-            self.recurse_in_place(&joined, false);
-        }
+    }
+
+    fn flush_cmd_boundary(
+        &mut self,
+        parsed: &ParsedShell,
+        metas: &[CmdMeta],
+        st: &mut ShellLoopState,
+        next_cmd_idx: usize,
+    ) {
+        self.flush_pending_cmd_actions(metas, st);
         while st.subshell_stack.last().is_some_and(|&(end, _)| next_cmd_idx > end) {
             if let Some((_, saved)) = st.subshell_stack.pop() {
                 *self.cwd = saved;
@@ -668,14 +734,12 @@ impl ShellScanCtx<'_, '_> {
         if st.record_heredoc_cwds {
             st.cmd_cwds.entry(next_cmd_idx).or_insert_with(|| self.cwd.clone());
         }
-        st.active_validator_script_idx = if self.depth == 0 && !self.cwd.cwd_home && !self.cwd.cwd_tainted && !*self.eval_tainted {
-            safe_validator_script_word_idx(parsed, metas, next_cmd_idx, self.shadowed, self.ctx)
+        st.active_validator_script_idx = if self.depth == 0 && !self.cwd.cwd_home && !self.cwd.cwd_tainted {
+            safe_validator_script_word_idx(parsed, metas, next_cmd_idx, self.ctx)
         } else {
             None
         };
-        st.active_ro_cortex = (!self.shadowed.iter().any(|s| s == "cortex"))
-            .then(|| classify_cortex_cmd_for_scan(parsed, &metas[next_cmd_idx], next_cmd_idx))
-            .flatten();
+        st.active_ro_cortex = classify_cortex_cmd_for_scan(parsed, &metas[next_cmd_idx], next_cmd_idx);
     }
 
     fn handle_redir_or_env_word(&mut self, word: &ShellWord, eff_cwd: &ShellCwdState, word_link_op: bool) {
@@ -686,7 +750,7 @@ impl ShellScanCtx<'_, '_> {
         }
         let safe_dev = word.is_env_assign && is_safe_dev_env_assign(&word.assembled, self.ctx);
         if !safe_dev {
-            for hit in check_word_hits(word, false, word.is_redir_target, eff_cwd, word_link_op, *self.eval_tainted, self.vars, self.ctx) {
+            for hit in check_word_hits(word, false, word.is_redir_target, eff_cwd, word_link_op, self.vars, self.ctx) {
                 self.out.push_hit(hit);
             }
         }
@@ -695,8 +759,6 @@ impl ShellScanCtx<'_, '_> {
             if !safe_dev {
                 self.check_env_rhs(&word.assembled, eff_cwd, word_link_op);
             }
-        } else if let Some(ifs) = expand_ifs_splits(&word.assembled) {
-            self.recurse_child(&ifs, false, eff_cwd, word_link_op);
         }
     }
 
@@ -716,7 +778,7 @@ impl ShellScanCtx<'_, '_> {
                 "guard.shell.protected-target",
                 hit,
                 ScanIntent::ReadOnly,
-                if *self.eval_tainted { Some("eval_tainted") } else { None },
+                None,
             );
         }
         let dyn_glob = word.had_cmd_subst
@@ -735,7 +797,7 @@ impl ShellScanCtx<'_, '_> {
         &mut self,
         word_idx: usize,
         word: &ShellWord,
-        meta: &super::cmd_classifier::CmdMeta,
+        meta: &CmdMeta,
         eff_cwd: &ShellCwdState,
         word_link_op: bool,
         st: &mut ShellLoopState,
@@ -750,12 +812,12 @@ impl ShellScanCtx<'_, '_> {
             && !meta.has_file_redir
             && !meta.has_heredoc
             && !meta.pipe_has_interpreter
-            && !st.cursor.is_active_shadowed(self.shadowed, *self.eval_tainted)
             && !word.had_cmd_subst;
-        let ro_cortex = st.active_ro_cortex.as_ref().is_some_and(|m| m.is_ro_operand(word_idx, eff_cwd, *self.eval_tainted));
-        let ro = (st.cursor.is_read_only_safe(meta, self.shadowed, *self.eval_tainted) || is_safe_dir_nav || ro_cortex)
+        let ro_cortex = st.active_ro_cortex.as_ref().is_some_and(|m| m.is_ro_operand(word_idx, eff_cwd));
+        let ro = (st.cursor.is_read_only_safe(meta) || is_safe_dir_nav || ro_cortex)
             && !st.cursor.denies_git_dir_inspection(&word.assembled);
-        let ancestor_guard = !ro && is_ancestor_destructive_cmd(st.cursor.active_cmd(), meta);
+        let ancestor_guard =
+            !ro && (is_ancestor_destructive_cmd(st.cursor.active_cmd(), meta) || meta.pipe_has_xargs);
         let is_safe_validator_arg = if let Some(script_idx) = st.active_validator_script_idx {
             word_idx == script_idx
                 || (!word.had_cmd_subst
@@ -777,18 +839,18 @@ impl ShellScanCtx<'_, '_> {
             let intent = if ro { ScanIntent::ReadOnly } else { ScanIntent::WriteOrExec };
             self.record_home_env_classified(&word.assembled, word, intent, word_link_op);
         }
-        if let Some(ifs) = expand_ifs_splits(&word.assembled) {
-            self.recurse_child(&ifs, false, eff_cwd, word_link_op);
-        }
         let mut had_word_hit = false;
         if !skip_skill_arg {
-            for hit in check_word_hits(word, ro, ancestor_guard, eff_cwd, word_link_op, *self.eval_tainted, self.vars, self.ctx) {
+            for hit in check_word_hits(word, ro, ancestor_guard, eff_cwd, word_link_op, self.vars, self.ctx) {
                 had_word_hit = true;
                 self.out.push_hit(hit);
             }
         }
         if !had_word_hit
-            && let Some(hit) = st.active_ro_cortex.as_ref().and_then(|m| check_cortex_ro_confined_arg(m, word_idx, word, eff_cwd, self.ctx))
+            && let Some(hit) = st
+                .active_ro_cortex
+                .as_ref()
+                .and_then(|m| check_cortex_ro_confined_arg(m, word_idx, word, eff_cwd, self.ctx))
         {
             self.out.push_hit(hit);
         }
@@ -798,23 +860,46 @@ impl ShellScanCtx<'_, '_> {
                 self.check_env_rhs(&word.assembled, eff_cwd, word_link_op);
             }
         }
-        if st.cursor.is_active_shadowed(self.shadowed, *self.eval_tainted) {
-            st.cursor.shadow_args.push(word.assembled.clone());
-            if has_inner_shell_delims(&word.assembled) {
-                self.recurse_child(&word.assembled, false, eff_cwd, word_link_op);
-            }
-        } else if !is_safe_validator_arg
-            && st.cursor.active_cmd().is_some_and(is_bypass_interpreter)
+        if !is_safe_validator_arg
+            && st.cursor.active_cmd().is_some_and(is_shell_dispatch_cmd)
             && has_inner_shell_delims(&word.assembled)
         {
-            self.recurse_child(&word.assembled, false, eff_cwd, word_link_op);
+            let ps = self.ps_mode || st.cursor.active_cmd().is_some_and(is_ps_dispatch_cmd);
+            self.recurse_child_mode(&word.assembled, ps, false, eff_cwd, word_link_op);
+        }
+    }
+
+    fn scan_stdin_body_for_meta(
+        &mut self,
+        body: &str,
+        meta_opt: Option<&CmdMeta>,
+        strict_shell: bool,
+        eff_cwd: &ShellCwdState,
+        link_op: bool,
+    ) {
+        if meta_opt.is_some_and(CmdMeta::is_shell_exec_target) {
+            let ps = meta_opt.is_some_and(|m| m.uses_ps_mode(self.ps_mode));
+            self.recurse_child_mode(body, ps, strict_shell, eff_cwd, link_op);
+        } else if let Some(m) = meta_opt.filter(|m| m.is_xargs_target()) {
+            self.scan_xargs_stdin_tokens(body, m, eff_cwd, link_op);
+        } else if let Some(m) = meta_opt.filter(|m| m.is_inline_script_target()) {
+            if m.cmd_base.as_deref().is_some_and(is_sed_cmd) && !is_strict_ro_sed_script(body) {
+                self.scan_script_write_targets(body, true, eff_cwd, link_op);
+            } else if m.cmd_base.as_deref().is_some_and(is_awk_cmd)
+                && awk_script_has_write_or_pipe_redir(body)
+            {
+                self.scan_script_write_targets(body, false, eff_cwd, link_op);
+            }
+            for hit in scan_inline_script_secrets(body, eff_cwd, self.ctx) {
+                self.out.push_hit(hit);
+            }
         }
     }
 
     fn scan_heredoc_bodies(
         &mut self,
         parsed: &ParsedShell,
-        metas: &[super::cmd_classifier::CmdMeta],
+        metas: &[CmdMeta],
         cmd_cwds: &HashMap<usize, ShellCwdState>,
     ) {
         for hd in &parsed.heredoc_bodies {
@@ -830,7 +915,12 @@ impl ShellScanCtx<'_, '_> {
             if !hd.delim_quoted {
                 let (substs, unclosed) = extract_unquoted_heredoc_substs(&hd.body);
                 if unclosed {
-                    self.out.push_target("guard.shell.malformed-syntax", "<unclosed-heredoc-subst>".to_string(), ScanIntent::WriteOrExec, Some("malformed_syntax"));
+                    self.out.push_target(
+                        "guard.shell.malformed-syntax",
+                        "<unclosed-heredoc-subst>".to_string(),
+                        ScanIntent::WriteOrExec,
+                        Some("malformed_syntax"),
+                    );
                 }
                 for s in &substs {
                     self.recurse_child(s, true, &hd_cwd, hd_link_op);
@@ -839,84 +929,46 @@ impl ShellScanCtx<'_, '_> {
                     self.recurse_child(span, false, &hd_cwd, hd_link_op);
                 }
             }
-            let hd_cmd = hd_meta.and_then(|m| m.cmd_base.as_deref());
-            if hd_cmd.is_some_and(is_shell_interpreter) || hd_meta.is_some_and(|m| m.pipe_has_shell_interp) {
-                self.recurse_child(&hd.body, true, &hd_cwd, hd_link_op);
-            } else if hd_cmd.is_some_and(|c| is_inline_code_interpreter(c) || is_awk_cmd(c) || is_sed_cmd(c))
-                || hd_meta.is_some_and(|m| m.pipe_has_interpreter)
-            {
-                for hit in scan_inline_script_paths(&hd.body, None, &hd_cwd, hd_link_op, self.ctx) {
-                    self.out.push_hit(hit);
-                }
-            } else if heredoc_is_executed_or_written(parsed, metas, hd.cmd_idx) {
-                self.recurse_child(&hd.body, false, &hd_cwd, hd_link_op);
-                for hit in scan_inline_script_paths(&hd.body, None, &hd_cwd, hd_link_op, self.ctx) {
-                    self.out.push_hit(hit);
-                }
-            }
+            self.scan_stdin_body_for_meta(&hd.body, hd_meta, true, &hd_cwd, hd_link_op);
         }
     }
+
     fn handle_non_cmd_word_arg(
         &mut self,
         word_idx: usize,
         word: &ShellWord,
-        meta: &super::cmd_classifier::CmdMeta,
+        meta: &CmdMeta,
         word_link_op: bool,
         st: &mut ShellLoopState,
     ) {
-        let chdir_opt = if st.cursor.active_cmd() == Some("env") {
-            parse_env_chdir_arg(&mut st.env_expect_chdir, &mut st.env_saw_dd, &word.assembled)
-        } else {
-            st.pwsh_wd.feed(st.cursor.active_cmd(), &word.assembled)
-        };
-        if let Some(chdir_tok) = chdir_opt {
+        if st.cursor.active_cmd() == Some("env")
+            && let Some(chdir_tok) = parse_env_chdir_arg(&mut st.env_expect_chdir, &mut st.env_saw_dd, &word.assembled)
+        {
             self.handle_chdir_token(chdir_tok, word, st, word_link_op);
         }
         let eff_cwd = st.cmd_cwd_override.as_ref().unwrap_or(self.cwd).clone();
-        if (meta.pipe_has_interpreter || meta.in_proc_subst || meta.has_custom_fd_dup)
-            && st.cursor.active_cmd().is_some_and(|c| !is_bypass_interpreter(c) && !is_awk_cmd(c) && !is_sed_cmd(c))
-        {
-            let scan_inline = meta.pipe_has_inline_interp || meta.in_proc_subst || meta.has_custom_fd_dup;
-            self.recurse_child(&word.assembled, meta.pipe_has_shell_interp, &eff_cwd, word_link_op);
-            if scan_inline {
-                for hit in scan_inline_script_paths(&word.assembled, Some(&word.raw), &eff_cwd, word_link_op, self.ctx) {
-                    self.out.push_hit(hit);
-                }
-            }
-            if let Some(decoded) = decode_printf_escapes(&word.assembled) {
-                if contains_inline_suppression_comment(&decoded) {
-                    self.out.suppression_hit = true;
-                }
-                self.recurse_child(&decoded, meta.pipe_has_shell_interp, &eff_cwd, word_link_op);
-                if scan_inline {
-                    for hit in scan_inline_script_paths(&decoded, None, &eff_cwd, word_link_op, self.ctx) {
-                        self.out.push_hit(hit);
-                    }
-                }
-            }
+        if meta.feeds_shell_pipe(st.cursor.active_cmd()) {
+            st.cursor.record_pipe_shell_arg(&word.assembled);
+            let ps = meta.uses_ps_mode(self.ps_mode);
+            self.recurse_child_mode(&word.assembled, ps, true, &eff_cwd, word_link_op);
         }
-        let was_env = st.cursor.active_cmd() == Some("env");
-        let role = st.cursor.classify_arg(word, meta, self.depth > 0 || meta.in_proc_subst, self.shadowed, *self.eval_tainted);
-        if was_env && st.cursor.active_cmd() != Some("env") {
-            st.pwsh_wd.reset();
-        }
+        let role = st.cursor.classify_arg(word, meta, self.depth > 0 || meta.in_proc_subst);
         match role {
             ArgRole::ShellCommand(inner) => self.recurse_child(inner, true, &eff_cwd, word_link_op),
-            ArgRole::InlineScript { code, raw, is_sed, .. } => {
+            ArgRole::InlineScript { code, is_sed } => {
                 if contains_inline_suppression_comment(code) || contains_inline_suppression_comment(&code.replace("\\/", "/")) {
                     self.out.suppression_hit = true;
                 }
-                if let Some(p) = match_home_env(code, false) {
-                    self.out.set_home(p);
+                let sed_ro_script = is_sed && is_strict_ro_sed_script(code);
+                let is_awk_write = !is_sed
+                    && st.cursor.active_cmd().is_some_and(is_awk_cmd)
+                    && awk_script_has_write_or_pipe_redir(code);
+                if (is_sed && !sed_ro_script) || is_awk_write {
+                    self.scan_script_write_targets(code, is_sed, &eff_cwd, word_link_op);
                 }
-                if !(is_sed && meta.sed_ro_safe) {
-                    for hit in scan_inline_script_paths(code, raw, &eff_cwd, word_link_op, self.ctx) {
+                if !sed_ro_script {
+                    for hit in scan_inline_script_secrets(code, &eff_cwd, self.ctx) {
                         self.out.push_hit(hit);
-                    }
-                }
-                if is_sed {
-                    for sed_cmd in extract_sed_exec_commands(code) {
-                        self.recurse_child(&sed_cmd, false, &eff_cwd, word_link_op);
                     }
                 }
             }
@@ -926,7 +978,7 @@ impl ShellScanCtx<'_, '_> {
                     if let Some(p) = match_home_env(&word.assembled, false) {
                         self.out.set_home(p);
                     }
-                    for hit in check_word_hits(word, false, false, &eff_cwd, word_link_op, *self.eval_tainted, self.vars, self.ctx) {
+                    for hit in check_word_hits(word, false, false, &eff_cwd, word_link_op, self.vars, self.ctx) {
                         self.out.push_hit(hit);
                     }
                 }
@@ -943,32 +995,41 @@ fn scan_inner(
     depth: usize,
     strict_syntax: bool,
     cwd: &mut ShellCwdState,
-    shadowed: &mut Vec<String>,
-    eval_tainted: &mut bool,
     link_op_tainted: bool,
     vars: &mut HashMap<String, String>,
     out: &mut ShellScanOutcome,
 ) {
     if strict_syntax && parsed.unclosed_quote {
-        out.push_target("guard.shell.malformed-syntax", "<unclosed-shell-quote>".to_string(), ScanIntent::WriteOrExec, Some("malformed_syntax"));
+        out.push_target(
+            "guard.shell.malformed-syntax",
+            "<unclosed-shell-quote>".to_string(),
+            ScanIntent::WriteOrExec,
+            Some("malformed_syntax"),
+        );
     } else if strict_syntax && parsed.undecodable_ansi_c {
-        out.push_target("guard.shell.malformed-syntax", "<undecodable-ansi-c-escape>".to_string(), ScanIntent::WriteOrExec, Some("malformed_syntax"));
+        out.push_target(
+            "guard.shell.malformed-syntax",
+            "<undecodable-ansi-c-escape>".to_string(),
+            ScanIntent::WriteOrExec,
+            Some("malformed_syntax"),
+        );
     }
-    merge_shadowed(shadowed, &parsed.shadowed_cmds);
     let metas = summarize_commands(parsed);
     for sweep_hit in check_workspace_root_sweep(parsed, &metas, ctx) {
         out.push_hit(sweep_hit);
     }
-    let has_config_env = parsed.words.iter().any(|w| w.assembled == "--config-env" || w.assembled.starts_with("--config-env="));
+    let has_config_env = parsed
+        .words
+        .iter()
+        .any(|w| w.assembled == "--config-env" || w.assembled.starts_with("--config-env="));
     let mut st = ShellLoopState::new(parsed);
     let mut state = ShellScanCtx {
         ctx,
         depth,
+        ps_mode: parsed.ps_mode,
         has_config_env,
         link_op_tainted,
         cwd,
-        shadowed,
-        eval_tainted,
         vars,
         out,
     };
@@ -989,31 +1050,40 @@ fn scan_inner(
             state.recurse_child(span, strict_syntax, &eff_cwd, word_link_op);
         }
         if word.is_herestring_operand {
-            if contains_inline_suppression_comment(&word.assembled) { state.out.suppression_hit = true; }
-            if let Some(p) = match_home_env(&word.assembled, false) { state.out.set_home(p); }
-            state.recurse_child(&word.assembled, false, &eff_cwd, word_link_op);
+            if contains_inline_suppression_comment(&word.assembled) {
+                state.out.suppression_hit = true;
+            }
+            if let Some(p) = match_home_env(&word.assembled, false) {
+                state.out.set_home(p);
+            }
+            state.scan_stdin_body_for_meta(
+                &word.assembled,
+                metas.get(word.cmd_idx),
+                false,
+                &eff_cwd,
+                word_link_op,
+            );
             continue;
         }
-        if word.is_fd_dup { continue; }
+        if word.is_fd_dup {
+            continue;
+        }
         if word.is_redir_target || word.is_env_assign {
             state.handle_redir_or_env_word(word, &eff_cwd, word_link_op);
             continue;
         }
         if word.is_cmd_pos {
-            if contains_inline_suppression_comment(&word.assembled) { state.out.suppression_hit = true; }
-            if let Some(p) = match_home_env(&word.assembled, true) { state.out.set_home(p); }
-            for hit in check_word_hits(word, false, false, &eff_cwd, link_op_tainted, *state.eval_tainted, state.vars, state.ctx) {
+            if contains_inline_suppression_comment(&word.assembled) {
+                state.out.suppression_hit = true;
+            }
+            if let Some(p) = match_home_env(&word.assembled, true) {
+                state.out.set_home(p);
+            }
+            for hit in check_word_hits(word, false, false, &eff_cwd, link_op_tainted, state.vars, state.ctx) {
                 state.out.push_hit(hit);
             }
-            if let Some(ifs) = expand_ifs_splits(&word.assembled) {
-                state.recurse_child(&ifs, false, &eff_cwd, word_link_op);
-            }
             let base = cmd_base_lower(&word.assembled);
-            if matches!(base.as_str(), "eval" | "source" | ".") {
-                *state.eval_tainted = true;
-            }
             (st.env_expect_chdir, st.env_saw_dd) = (false, false);
-            st.pwsh_wd.reset();
             st.pending_cwd.enter_cmd(&base);
             st.cursor.enter_cmd_pos(base);
             continue;
@@ -1021,68 +1091,34 @@ fn scan_inner(
         state.handle_non_cmd_word_arg(word_idx, word, &metas[word.cmd_idx], word_link_op, &mut st);
     }
 
-    if st.cursor.cd_targets_home() && !st.pending_cwd.saw_cd_dash() {
-        state.cwd.enter_home();
-        state.out.push_target(
-            "guard.shell.protected-target",
-            "~".to_string(),
-            ScanIntent::WriteOrExec,
-            if *state.eval_tainted { Some("eval_tainted") } else { None },
-        );
-    }
-    st.pending_cwd.apply(state.cwd, state.vars, state.ctx);
-    if !st.cursor.eval_args.is_empty() {
-        *state.eval_tainted = true;
-        state.recurse_in_place(&st.cursor.eval_args.join(" "), true);
-    }
-    if !st.cursor.pwsh_cmd_args.is_empty() {
-        let j = std::mem::take(&mut st.cursor.pwsh_cmd_args).join(" ");
-        let eff = st.cmd_cwd_override.as_ref().unwrap_or(state.cwd).clone();
-        state.recurse_child(&j, !j.contains('`'), &eff, link_op_tainted);
-    }
-    if !st.cursor.shadow_args.is_empty() {
-        state.recurse_in_place(&st.cursor.shadow_args.join(" "), false);
-    }
-    for stream in collect_combined_emitter_streams(parsed, &metas, link_op_tainted) {
-        if contains_inline_suppression_comment(&stream.payload) { state.out.suppression_hit = true; }
-        let cur_cwd = state.cwd.clone();
-        state.recurse_child(&stream.payload, stream.strict_sh, &cur_cwd, stream.link_flag);
-        if stream.scan_inline {
-            for hit in scan_inline_script_paths(&stream.payload, None, state.cwd, stream.link_flag, state.ctx) {
-                state.out.push_hit(hit);
-            }
-        }
-    }
+    state.flush_pending_cmd_actions(&metas, &mut st);
     state.scan_heredoc_bodies(parsed, &metas, &st.cmd_cwds);
 }
 
-pub(crate) fn scan_shell_targets_and_checks_with_mode(
-    parsed: &ParsedShell, ctx: &PathContext<'_>, initial_cwd_rel: Option<&[String]>,
-    initial_cwd_tainted: bool, strict_syntax: bool,
+pub(crate) fn scan_shell_targets_and_checks_with_cwd(
+    parsed: &ParsedShell,
+    ctx: &PathContext<'_>,
+    initial_cwd_rel: Option<&[String]>,
+    initial_cwd_tainted: bool,
 ) -> ShellScanOutcome {
     let mut out = ShellScanOutcome::default();
-    let (mut cwd, mut shadowed, mut eval_tainted, mut vars) = (
+    let (mut cwd, mut vars) = (
         ShellCwdState::from_initial(initial_cwd_rel, initial_cwd_tainted),
-        Vec::new(),
-        false,
         HashMap::new(),
     );
-    scan_inner(parsed, ctx, 0, strict_syntax, &mut cwd, &mut shadowed, &mut eval_tainted, false, &mut vars, &mut out);
+    scan_inner(parsed, ctx, 0, true, &mut cwd, false, &mut vars, &mut out);
     out
 }
 
-pub(crate) fn scan_shell_targets_and_checks_with_cwd(
-    parsed: &ParsedShell, ctx: &PathContext<'_>, initial_cwd_rel: Option<&[String]>, initial_cwd_tainted: bool,
+pub(crate) fn scan_shell_targets_and_checks(
+    parsed: &ParsedShell,
+    ctx: &PathContext<'_>,
 ) -> ShellScanOutcome {
-    scan_shell_targets_and_checks_with_mode(parsed, ctx, initial_cwd_rel, initial_cwd_tainted, true)
-}
-
-pub(crate) fn scan_shell_targets_and_checks(parsed: &ParsedShell, ctx: &PathContext<'_>) -> ShellScanOutcome {
     scan_shell_targets_and_checks_with_cwd(parsed, ctx, None, false)
 }
 
-/// Scan an inline workflow script (e.g., Antigravity `run_workflow` `Script` or `ScriptPath` file
-/// contents, `ADR-0014` §1) for protected/secret paths, link ops, and `$HOME` env access.
+/// Scan an inline workflow `Script` (Antigravity `run_workflow` / Claude `Workflow`) strictly for
+/// direct Tier-1B/2B secret path references (`ADR-20261228-A1E4E5` §1.6).
 pub(crate) fn scan_workflow_script_paths_with_cwd(
     code: &str,
     ctx: &PathContext<'_>,
@@ -1090,7 +1126,7 @@ pub(crate) fn scan_workflow_script_paths_with_cwd(
     initial_cwd_tainted: bool,
 ) -> Vec<ShellTargetHit> {
     let cwd = ShellCwdState::from_initial(initial_cwd_rel, initial_cwd_tainted);
-    scan_inline_script_paths(code, None, &cwd, false, ctx)
+    scan_inline_script_secrets(code, &cwd, ctx)
 }
 
 pub fn find_protected_shell_command_target(
