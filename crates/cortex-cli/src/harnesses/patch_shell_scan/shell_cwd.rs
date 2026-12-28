@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::cmd_classifier::{CmdMeta, is_null_device};
+use super::cmd_classifier::{CmdMeta, cmd_base_lower, is_null_device};
 use super::home_env::{
     check_home_env_path, has_inner_shell_delims, is_benign_system_token, is_http_url,
     looks_like_shell_path, looks_like_shell_path_with_policy, strip_file_uri,
@@ -12,7 +12,7 @@ use super::protected_targets::{ScanIntent, ShellTargetHit};
 use super::secret_globs::{
     expand_comma_braces, expand_known_vars, glob_matches_protected_target_with_policy,
 };
-use super::shell_lexer::ShellWord;
+use super::shell_lexer::{ParsedShell, ShellWord};
 use super::shell_quotes::scan_command_subtokens;
 use crate::harnesses::path_namei::{
     MAX_PATH_SEGMENT_DEPTH, rejects_raw_ancestor_symlinks_before_dotdot,
@@ -378,6 +378,78 @@ pub(super) fn is_ancestor_destructive_cmd(cmd_base: Option<&str>, meta: &CmdMeta
     }
 }
 
+/// Closed allowlist of non-mutating inspection, loop-syntax, and build-check commands eligible
+/// for workflow guidance when a repo-custom workspace glob overlaps a protected path.
+pub(super) fn is_guidance_safe_cmd(cmd_base: Option<&str>) -> bool {
+    matches!(
+        cmd_base,
+        Some(
+            "for" | "do" | "done" | "ls" | "cat" | "head" | "tail" | "wc" | "stat" | "file"
+                | "rg" | "grep" | "egrep" | "fgrep" | "find" | "diff" | "cmp" | "comm" | "test"
+                | "[" | "[[" | "readlink" | "realpath" | "echo" | "printf" | "basename"
+                | "dirname" | "true" | "false" | "du" | "tree" | "cargo"
+        )
+    )
+}
+
+fn has_mutating_cargo_subcmd(parsed: &ParsedShell, metas: &[CmdMeta]) -> bool {
+    for (cmd_idx, meta) in metas.iter().enumerate() {
+        if meta.cmd_base.as_deref() != Some("cargo") {
+            continue;
+        }
+        let mut subcmd: Option<&str> = None;
+        for w in parsed.words.iter().filter(|w| w.cmd_idx == cmd_idx && !w.is_cmd_pos) {
+            let t = w.assembled.as_str();
+            if t == "--fix" || t.starts_with("--fix=") {
+                return true;
+            }
+            if subcmd.is_none() && !t.starts_with('-') && !t.starts_with('+') {
+                subcmd = Some(t);
+            }
+        }
+        if !matches!(
+            subcmd,
+            Some(
+                "check" | "clippy" | "metadata" | "tree" | "pkgid" | "locate-project"
+                    | "verify-project" | "version"
+            )
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return `true` iff any command in the parsed shell performs a file redirection, heredoc,
+/// command/process substitution, link op, `xargs`/interpreter pipe, env assignment, mutating
+/// `cargo` subcommand, or invokes any command outside [`is_guidance_safe_cmd`].
+pub(super) fn shell_has_mutation_or_interp(parsed: &ParsedShell, metas: &[CmdMeta]) -> bool {
+    metas.iter().any(|m| {
+        m.has_file_redir
+            || m.has_custom_fd_dup
+            || m.has_heredoc
+            || m.in_proc_subst
+            || m.has_proc_subst_arg
+            || m.is_link_op
+            || m.has_xargs
+            || m.pipe_has_xargs
+            || m.pipe_has_interpreter
+            || m.pipe_has_inline_interp
+            || m.unsafe_ro_indirect_flag.is_some()
+            || m.has_find_unsafe_ro_flag
+            || m.has_find_symlink_follow
+            || is_ancestor_destructive_cmd(m.cmd_base.as_deref(), m)
+            || (m.cmd_base.is_some() && !is_guidance_safe_cmd(m.cmd_base.as_deref()))
+    }) || parsed.words.iter().any(|w| {
+        w.had_cmd_subst
+            || !w.nested_cmds.is_empty()
+            || w.is_herestring_operand
+            || w.is_env_assign
+            || (w.is_cmd_pos
+                && !is_guidance_safe_cmd(Some(cmd_base_lower(&w.assembled).as_str())))
+    }) || has_mutating_cargo_subcmd(parsed, metas)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SingleHit {
     Protected(String),
@@ -565,6 +637,7 @@ pub(super) fn check_word_hits(
             intent,
             non_grantable_reason: default_reason,
             is_dir_target: false,
+            allow_glob_guidance: false,
         },
         SingleHit::ProtectedAncestor(tok) => ShellTargetHit {
             rule_id: "guard.shell.protected-ancestor",
@@ -576,6 +649,7 @@ pub(super) fn check_word_hits(
                 "protected_ancestor"
             }),
             is_dir_target: true,
+            allow_glob_guidance: false,
         },
     };
     let prot = |tok: String| to_hit(SingleHit::Protected(tok));
@@ -627,6 +701,7 @@ pub(super) fn check_word_hits(
                         "obfuscated_glob"
                     }),
                     is_dir_target: false,
+                    allow_glob_guidance: false,
                 },
             );
         }
@@ -678,6 +753,7 @@ pub(super) fn check_word_hits(
                     intent: ScanIntent::WriteOrExec,
                     non_grantable_reason: Some("tainted_cwd"),
                     is_dir_target: false,
+                    allow_glob_guidance: false,
                 },
             );
         }

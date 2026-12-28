@@ -250,7 +250,7 @@ pub fn evaluate_claude_pre_tool_use_json(
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
-                "permissionDecisionReason": "POLICY_TAMPER_DETECTED: missing workspace `cwd` in Claude Code PreToolUse payload. Do NOT attempt workarounds."
+                "permissionDecisionReason": "POLICY_TAMPER_DETECTED: [rule=guard.workspace.missing-cwd] missing workspace `cwd` in Claude Code PreToolUse payload. Do NOT attempt workarounds."
             }
         });
     }

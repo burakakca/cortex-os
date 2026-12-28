@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::harnesses::guard_core::PreToolUseDecision;
-use crate::harnesses::guard_core_denials::truncate_token;
+use crate::harnesses::guard_core_denials::{DenialKind, deny_guardrail_guidance, truncate_token};
 use crate::harnesses::patch_shell_scan::{
     is_safe_hidden_search_extension_glob, is_secret_targeted_glob_pattern,
 };
@@ -85,11 +85,17 @@ pub(crate) fn evaluate_read_only_search_sweep(
     for g in &file_globs {
         if is_secret_targeted_glob_pattern(g) {
             let shown = truncate_token(g);
-            return Some(PreToolUseDecision::deny_with_diag(
+            return Some(PreToolUseDecision::deny_typed(
+                DenialKind::SecurityBlock {
+                    blocked_by: "tier2_grant_required",
+                    recommended_human_command: Some(
+                        "cortex grant approve <REQUEST_ID> --ack-secret-risk",
+                    ),
+                },
                 "guard.search.secret-sweep",
                 Some((*g).to_string()),
                 format!(
-                    "POLICY_TAMPER_DETECTED: [rule=guard.search.secret-sweep] TIER2_SENSITIVE_BREAK_GLASS: read-only search tool '{tool_name}' pattern '{shown}' targets protected Tier-2B secret files. Do NOT attempt search-based secret sweeps; ask the human user or request a single-file break-glass grant via `cortex_request_access`."
+                    "TIER2_SENSITIVE_BREAK_GLASS: read-only search tool '{tool_name}' pattern '{shown}' targets protected Tier-2B secret files. Do NOT attempt search-based secret sweeps; ask the human user or request a single-file break-glass grant via `cortex_request_access`."
                 ),
             ));
         }
@@ -150,12 +156,13 @@ pub(crate) fn evaluate_read_only_search_sweep(
                 .copied()
                 .map(truncate_token)
                 .unwrap_or_else(|| ".".to_string());
-            return Some(PreToolUseDecision::deny_with_diag(
+            return Some(deny_guardrail_guidance(
                 "guard.search.secret-sweep",
                 Some(shown.clone()),
-                format!(
-                    "POLICY_TAMPER_DETECTED: [rule=guard.search.secret-sweep] TIER2_SENSITIVE_BREAK_GLASS: hidden-file directory sweep via '{tool_name}' on '{shown}' (IncludeHidden=true) is blocked without explicit non-secret source/doc extension filters (e.g. `*.rs`, `*.ts`, `*.md`). Do NOT attempt hidden directory secret sweeps."
+                &format!(
+                    "hidden-file directory search via '{tool_name}' on '{shown}' (IncludeHidden=true) requires explicit non-secret source/doc extension filters"
                 ),
+                "Set IncludeHidden=false, or restrict Includes to explicit source/doc extensions (e.g. '*.rs', '*.ts', '*.md').",
             ));
         }
     }

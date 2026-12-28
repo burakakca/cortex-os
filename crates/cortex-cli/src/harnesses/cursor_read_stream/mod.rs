@@ -410,7 +410,7 @@ pub fn evaluate_cursor_before_read_file_reader<R: Read>(
         .or(fallback_workspace)
     else {
         return format_before_read_file_deny(
-            "POLICY_TAMPER_DETECTED: missing workspace `cwd`/`workspace_roots` in Cursor beforeReadFile payload",
+            "POLICY_TAMPER_DETECTED: [rule=guard.workspace.missing-cwd] missing workspace `cwd`/`workspace_roots` in Cursor beforeReadFile payload",
         );
     };
     if meta.top_level_paths.is_empty() {

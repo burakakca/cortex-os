@@ -35,6 +35,7 @@ pub use consume::{
     BatchGrantDecision, BatchGrantRequirement, check_and_consume_grants_for_batch,
     check_and_consume_grants_for_batch_with_caller, check_non_subagent_for_grant_use,
 };
+pub(crate) use consume::find_matching_grant_for_req_with_scope;
 pub use reauth::{
     CLOCK_ROLLBACK_TOLERANCE_SECS, MAX_REAUTH_SESSIONS, MAX_REAUTH_STORE_BYTES,
     REAUTH_TTL_DEFAULT_SECS, REAUTH_TTL_MAX_SECS, REAUTH_TTL_MIN_SECS, ReauthSessionAttestation,

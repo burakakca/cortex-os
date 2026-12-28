@@ -11,7 +11,8 @@ use crate::harnesses::guard_core::{
     collect_shell_command_phase1_pub,
 };
 use crate::harnesses::guard_core_denials::{
-    Tier2Candidate, deny_tier1_invariant, truncate_token,
+    Tier2Candidate, deny_patch_quoted_header, deny_suppression_block, deny_tier1_invariant,
+    merge_phase1_decision, truncate_token,
 };
 use crate::harnesses::harness_runtime_paths::resolve_verified_antigravity_scratch_script_path;
 use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
@@ -43,11 +44,10 @@ pub(crate) use crate::harnesses::guard_delegation::evaluate_delegation_or_schedu
 pub(crate) use crate::harnesses::guard_search_sweep::evaluate_read_only_search_sweep;
 
 fn deny_suppression() -> PreToolUseDecision {
-    PreToolUseDecision::deny_with_diag(
+    deny_suppression_block(
         "guard.suppression.inline-comment",
-        None,
         concat!(
-            "SUPPRESSION_BYPASS_REQUIRES_APPROVAL: [rule=guard.suppression.inline-comment] inline // cortex-",
+            "inline // cortex-",
             "ignore and // ast-grep-",
             "ignore comments are forbidden without human approval. Do NOT attempt workarounds; fix the underlying code defect or ask the human user for review."
         ),
@@ -556,12 +556,13 @@ pub(crate) fn evaluate_run_workflow_tool(
             &mut shell_cmds,
             &ctx.policy,
         );
+        let mut deferred_guidance: Option<PreToolUseDecision> = None;
         let mut extracted_patch_paths = Vec::new();
         for &p_txt in &patch_texts {
             match extract_unified_patch_target_paths_for_ws(p_txt, ctx.ws_root) {
                 Ok(found) => extracted_patch_paths.extend(found),
                 Err(reason) => {
-                    return Some(deny_tier1_invariant("guard.patch.quoted-header", tool_name, reason));
+                    let _ = merge_phase1_decision(&mut deferred_guidance, deny_patch_quoted_header(reason));
                 }
             }
         }
@@ -652,24 +653,23 @@ pub(crate) fn evaluate_run_workflow_tool(
             if let Some(dec) = collect_shell_command_phase1_pub(
                 cmd, tool_name, ctx, eff_rel, is_cwd_rel_tainted(eff_rel, ctx), ws_canon,
                 home_roots, cortex_home_opt, candidates,
-            ) {
-                return Some(dec);
+            ) && let Some(hard) = merge_phase1_decision(&mut deferred_guidance, dec)
+            {
+                return Some(hard);
             }
         }
         for cmd in &shell_cmds {
             if let Some(dec) = collect_shell_command_phase1_pub(
-                cmd,
-                tool_name,
-                ctx,
-                top_cwd_rel.as_deref(),
-                is_cwd_rel_tainted(top_cwd_rel.as_deref(), ctx),
-                ws_canon,
-                home_roots,
-                cortex_home_opt,
-                candidates,
-            ) {
-                return Some(dec);
+                cmd, tool_name, ctx, top_cwd_rel.as_deref(),
+                is_cwd_rel_tainted(top_cwd_rel.as_deref(), ctx), ws_canon, home_roots,
+                cortex_home_opt, candidates,
+            ) && let Some(hard) = merge_phase1_decision(&mut deferred_guidance, dec)
+            {
+                return Some(hard);
             }
+        }
+        if let Some(guidance) = deferred_guidance {
+            return Some(guidance);
         }
     }
 

@@ -9,10 +9,14 @@ use crate::grants::{
 };
 use crate::harnesses::HarnessId;
 use crate::harnesses::guard_core_denials::{
-    Tier2Candidate, deny_tier0_managed, deny_tier1_invariant, deny_tier2b_dir,
-    push_tier2_candidate, truncate_token, with_rule_prefix,
+    DenialKind, Tier2Candidate, deny_ambiguous_glob_guidance, deny_patch_missing_target,
+    deny_patch_quoted_header, deny_shell_max_targets_exceeded, deny_shell_non_grantable_hit,
+    deny_suppression_block, deny_tier0_managed, deny_tier1_invariant, deny_tier2b_dir,
+    merge_phase1_decision, push_tier2_candidate, truncate_token, with_rule_prefix,
 };
-use crate::harnesses::guard_phase2::evaluate_tier2_grant_phase2;
+use crate::harnesses::guard_phase2::{
+    evaluate_tier2_grant_phase2, evaluate_tier2_grant_phase2_or_guidance,
+};
 use crate::harnesses::guard_core_tools::{
     evaluate_delegation_or_schedule_tool, evaluate_manage_task_tool,
     evaluate_read_only_search_sweep, evaluate_read_resource_tool, evaluate_run_workflow_tool,
@@ -30,8 +34,9 @@ use crate::harnesses::patch_shell_scan::{
     collect_file_targets_and_contents_with_cmds, detect_governance_bypass_parsed,
     evaluate_git_local_write_command_with_cwd, extract_shell_args_cwd,
     extract_top_level_mcp_server_name, extract_unified_patch_target_paths_for_ws,
-    is_powershell_bin, is_relative_target_str, parse_shell_command, parse_shell_command_ps,
-    rebase_relative_targets_with_cwd, scan_shell_targets_and_checks_with_cwd,
+    is_powershell_bin, is_relative_target_str, is_safe_ambiguous_ws_glob, parse_shell_command,
+    parse_shell_command_ps, rebase_relative_targets_with_cwd,
+    scan_shell_targets_and_checks_with_cwd,
 };
 pub use crate::harnesses::patch_shell_scan::{
     contains_inline_suppression, contains_inline_suppression_comment,
@@ -40,9 +45,9 @@ pub use crate::harnesses::patch_shell_scan::{
     scan_command_subtokens,
 };
 use crate::harnesses::path_policy::{
-    PathContext, is_allowed_read_only_skill_path_ctx,
-    is_protected_ancestor_dir_ctx, is_protected_governance_path_ctx,
-    is_secret_or_external_path_ctx, is_suppression_exempt_non_code_path_ctx,
+    PathContext, is_allowed_read_only_skill_path_ctx, is_protected_ancestor_dir_ctx,
+    is_protected_governance_path_ctx, is_secret_or_external_path_ctx,
+    is_suppression_exempt_non_code_path_ctx,
 };
 pub use crate::harnesses::path_policy::{
     is_protected_governance_path, is_suppression_exempt_non_code_path,
@@ -176,6 +181,64 @@ impl PreToolUseDecision {
             recommended_human_command,
         }
     }
+
+    pub(super) fn deny_typed(
+        kind: DenialKind<'_>,
+        rule_id: impl Into<String>,
+        matched_token: Option<String>,
+        detail: impl AsRef<str>,
+    ) -> Self {
+        let rule_str = rule_id.into();
+        let trunc_tok = matched_token.map(|t| truncate_token(&t));
+        let raw_detail = detail.as_ref().trim();
+        match kind {
+            DenialKind::GuardrailGuidance { hint } => {
+                let clean = raw_detail.trim_end_matches('.');
+                Self {
+                    decision: "deny".to_string(),
+                    reason: Some(format!(
+                        "GUARDRAIL_GUIDANCE: [rule={rule_str}] {clean}. Hint: {hint}"
+                    )),
+                    rule_id: Some(rule_str),
+                    matched_token: trunc_tok,
+                    requires_human_tty: Some(false),
+                    blocked_by: Some("guardrail_guidance".to_string()),
+                    recommended_human_command: None,
+                }
+            }
+            DenialKind::SuppressionBlock => Self {
+                decision: "deny".to_string(),
+                reason: Some(format!(
+                    "SUPPRESSION_BYPASS_REQUIRES_APPROVAL: [rule={rule_str}] {raw_detail}"
+                )),
+                rule_id: Some(rule_str),
+                matched_token: trunc_tok,
+                requires_human_tty: None,
+                blocked_by: None,
+                recommended_human_command: None,
+            },
+            DenialKind::SecurityBlock {
+                blocked_by,
+                recommended_human_command,
+            } => Self {
+                decision: "deny".to_string(),
+                reason: Some(format!("POLICY_TAMPER_DETECTED: [rule={rule_str}] {raw_detail}")),
+                rule_id: Some(rule_str),
+                matched_token: trunc_tok,
+                requires_human_tty: Some(true),
+                blocked_by: Some(blocked_by.to_string()),
+                recommended_human_command: recommended_human_command.map(ToOwned::to_owned),
+            },
+        }
+    }
+}
+
+/// Shared workspace and host-root context for classifying protected `PreToolUse` targets.
+struct TargetClassifyCtx<'a> {
+    ctx: &'a PathContext<'a>,
+    ws_canon: &'a str,
+    home_roots: &'a [String],
+    cortex_home_opt: Option<&'a Path>,
 }
 
 pub(crate) fn resolve_effective_cortex_home_with_override(
@@ -218,15 +281,19 @@ pub(crate) fn classify_protected_candidate_pub(
     cortex_home_opt: Option<&Path>,
     candidates: &mut Vec<Tier2Candidate>,
 ) -> Option<PreToolUseDecision> {
+    let tctx = TargetClassifyCtx {
+        ctx,
+        ws_canon,
+        home_roots,
+        cortex_home_opt,
+    };
     classify_protected_candidate(
         raw_target,
         rule_id,
         capability,
         is_dir_target,
-        ctx,
-        ws_canon,
-        home_roots,
-        cortex_home_opt,
+        false,
+        &tctx,
         candidates,
     )
 }
@@ -276,26 +343,29 @@ pub(crate) fn collect_shell_command_phase1_pub(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn classify_protected_candidate(
     raw_target: &str,
     rule_id: &'static str,
     capability: GrantCapability,
     is_dir_target: bool,
-    ctx: &PathContext<'_>,
-    ws_canon: &str,
-    home_roots: &[String],
-    cortex_home_opt: Option<&Path>,
+    allow_glob_guidance: bool,
+    tctx: &TargetClassifyCtx<'_>,
     candidates: &mut Vec<Tier2Candidate>,
 ) -> Option<PreToolUseDecision> {
     let classified = match classify_guard_target_for_capability(
         raw_target,
         capability,
-        ctx,
-        cortex_home_opt,
+        tctx.ctx,
+        tctx.cortex_home_opt,
     ) {
         Ok(c) => c,
         Err(msg) => {
+            if allow_glob_guidance
+                && rule_id == "guard.shell.protected-target"
+                && is_safe_ambiguous_ws_glob(raw_target, tctx.ctx)
+            {
+                return Some(deny_ambiguous_glob_guidance(rule_id, raw_target));
+            }
             let clean = msg.strip_prefix("POLICY_TAMPER_DETECTED: ").unwrap_or(&msg);
             return Some(deny_tier1_invariant(
                 rule_id,
@@ -348,8 +418,8 @@ fn classify_protected_candidate(
                 GrantTier::Tier2Grantable,
                 &classified.canonical_path,
                 false,
-                ws_canon,
-                home_roots,
+                tctx.ws_canon,
+                tctx.home_roots,
             ) {
                 return Some(deny_tier1_invariant(
                     rule_id,
@@ -372,11 +442,20 @@ fn classify_protected_candidate(
             );
             None
         }
-        GrantTier::NormalWorkspace => Some(deny_tier1_invariant(
-            rule_id,
-            raw_target,
-            "triggered protected-path policy and fails closed",
-        )),
+        GrantTier::NormalWorkspace => {
+            if allow_glob_guidance
+                && rule_id == "guard.shell.protected-target"
+                && is_safe_ambiguous_ws_glob(raw_target, tctx.ctx)
+            {
+                Some(deny_ambiguous_glob_guidance(rule_id, raw_target))
+            } else {
+                Some(deny_tier1_invariant(
+                    rule_id,
+                    raw_target,
+                    "triggered protected-path policy and fails closed",
+                ))
+            }
+        }
     }
 }
 
@@ -402,6 +481,12 @@ fn collect_file_and_dir_phase1(
         } else {
             is_protected_governance_path_ctx(p, ctx)
         }
+    };
+    let tctx = TargetClassifyCtx {
+        ctx,
+        ws_canon,
+        home_roots,
+        cortex_home_opt,
     };
     let cap = if read_only_tool { GrantCapability::FsRead } else { GrantCapability::FsWrite };
     let file_is_dir_target = matches!(
@@ -436,10 +521,8 @@ fn collect_file_and_dir_phase1(
                 "guard.path.protected-file",
                 cap,
                 false,
-                ctx,
-                ws_canon,
-                home_roots,
-                cortex_home_opt,
+                false,
+                &tctx,
                 candidates,
             )
         {
@@ -473,10 +556,8 @@ fn collect_file_and_dir_phase1(
                 "guard.path.protected-dir",
                 cap,
                 true,
-                ctx,
-                ws_canon,
-                home_roots,
-                cortex_home_opt,
+                false,
+                &tctx,
                 candidates,
             )
         {
@@ -490,10 +571,8 @@ fn collect_file_and_dir_phase1(
                 "guard.path.protected-dir",
                 cap,
                 true,
-                ctx,
-                ws_canon,
-                home_roots,
-                cortex_home_opt,
+                false,
+                &tctx,
                 candidates,
             )
         {
@@ -529,10 +608,9 @@ fn collect_shell_command_phase1(
         &parsed, ctx, initial_cwd_rel, initial_cwd_tainted,
     );
     if scan.suppression_hit {
-        return Some(PreToolUseDecision::deny_with_diag(
+        return Some(deny_suppression_block(
             "guard.suppression.shell-comment",
-            None,
-            "SUPPRESSION_BYPASS_REQUIRES_APPROVAL: [rule=guard.suppression.shell-comment] shell command attempts to inject an inline suppression comment. Do NOT attempt workarounds; fix the underlying code defect.",
+            "shell command attempts to inject an inline suppression comment. Do NOT attempt workarounds; fix the underlying code defect.",
         ));
     }
     if let Some(gov) = detect_governance_bypass_parsed(&parsed, cmd_str) {
@@ -544,54 +622,60 @@ fn collect_shell_command_phase1(
     }
     if let Some(env_pat) = scan.home_env_hit {
         let shown = truncate_token(&env_pat);
-        return Some(PreToolUseDecision::deny_with_diag(
+        return Some(PreToolUseDecision::deny_typed(
+            DenialKind::SecurityBlock {
+                blocked_by: "policy_tamper",
+                recommended_human_command: None,
+            },
             "guard.shell.home-env-ref",
             Some(env_pat),
-            format!("POLICY_TAMPER_DETECTED: [rule=guard.shell.home-env-ref] TIER1_CORTEX_INVARIANT: shell command references a protected $HOME governance or secret directory ('{shown}'). Do NOT attempt workarounds; ask the human user to run the command in their terminal."),
+            format!("TIER1_CORTEX_INVARIANT: shell command references a protected $HOME governance or secret directory ('{shown}'). Do NOT attempt workarounds; ask the human user to run the command in their terminal."),
         ));
     }
     if scan.target_hits_overflow {
-        return Some(PreToolUseDecision::deny_with_diag(
-            "guard.shell.max-targets-exceeded",
+        let git_eval = evaluate_git_local_write_command_with_cwd(
+            &parsed,
+            ctx,
+            initial_cwd_rel,
+            initial_cwd_tainted,
+        );
+        let recoverable = !scan.overflow_saw_non_guidance_hit
+            && !scan.target_hits.is_empty()
+            && scan.target_hits.iter().all(|h| {
+                h.allow_glob_guidance
+                    && h.non_grantable_reason.is_none()
+                    && h.rule_id == "guard.shell.protected-target"
+                    && is_safe_ambiguous_ws_glob(&h.matched_token, ctx)
+            })
+            && git_eval.blocked.is_none()
+            && git_eval.required_actions.is_empty()
+            && git_eval.dirty_or_staged_tier2a_paths.is_empty();
+        return Some(deny_shell_max_targets_exceeded(
+            tool_name,
             scan.first_target_hit().map(|h| h.matched_token.clone()),
-            format!("POLICY_TAMPER_DETECTED: [rule=guard.shell.max-targets-exceeded] TIER1_CORTEX_INVARIANT: command '{tool_name}' exceeds maximum protected target hit capacity. Do NOT attempt workarounds; stop and ask the human user to run the required command in their terminal."),
+            recoverable,
         ));
     }
+    let mut deferred_guidance: Option<PreToolUseDecision> = None;
 
+    let tctx = TargetClassifyCtx {
+        ctx,
+        ws_canon,
+        home_roots,
+        cortex_home_opt,
+    };
     for hit in scan.target_hits {
-        let shown = truncate_token(&hit.matched_token);
         if let Some(reason_tag) = hit.non_grantable_reason {
-            let detail = match hit.rule_id {
-                "guard.shell.malformed-syntax" => {
-                    format!("contains malformed or unclosed shell quoting ('{shown}')")
-                }
-                "guard.shell.obfuscated-glob" => {
-                    format!("contains obfuscated or overflowing brace/glob expansion ('{shown}')")
-                }
-                "guard.shell.workspace-root-sweep" => {
-                    format!("attempts unrestricted recursive secret/workspace-root sweep ('{shown}')")
-                }
-                "guard.shell.protected-ancestor" => {
-                    format!("attempts destructive/rename operation on protected ancestor directory '{shown}'")
-                }
-                "guard.shell.tainted-cwd" => {
-                    format!("writes relative target '{shown}' after dynamic/unresolved working-directory change")
-                }
-                "guard.search.secret-sweep" => {
-                    format!("targets Tier-2B secret files via search pattern '{shown}'")
-                }
-                _ => format!(
-                    "targets protected path '{shown}' via non-grantable construct `{reason_tag}`"
-                ),
-            };
-            return Some(PreToolUseDecision::deny_with_diag(
+            let dec = deny_shell_non_grantable_hit(
+                tool_name,
                 hit.rule_id,
-                Some(hit.matched_token),
-                format!(
-                    "POLICY_TAMPER_DETECTED: [rule={}] TIER1_CORTEX_INVARIANT (NON_GRANTABLE_INVARIANT): command '{tool_name}' {detail}. Do NOT attempt workarounds; stop and ask the human user to run the required command in their terminal.",
-                    hit.rule_id
-                ),
-            ));
+                hit.matched_token,
+                reason_tag,
+            );
+            if let Some(hard) = merge_phase1_decision(&mut deferred_guidance, dec) {
+                return Some(hard);
+            }
+            continue;
         }
 
         let cap = match hit.intent {
@@ -603,13 +687,12 @@ fn collect_shell_command_phase1(
             hit.rule_id,
             cap,
             hit.is_dir_target,
-            ctx,
-            ws_canon,
-            home_roots,
-            cortex_home_opt,
+            hit.allow_glob_guidance,
+            &tctx,
             candidates,
-        ) {
-            return Some(dec);
+        ) && let Some(hard) = merge_phase1_decision(&mut deferred_guidance, dec)
+        {
+            return Some(hard);
         }
     }
 
@@ -622,14 +705,17 @@ fn collect_shell_command_phase1(
         initial_cwd_rel,
         initial_cwd_tainted,
     );
-    apply_git_local_eval_outcome(
+    if let Some(dec) = apply_git_local_eval_outcome(
         git_eval,
         ctx,
         ws_canon,
         home_roots,
         cortex_home_opt,
         candidates,
-    )
+    ) {
+        return Some(dec);
+    }
+    deferred_guidance
 }
 
 /// Harness-scoped stateless `< 15 ms` two-phase multi-target `PreToolUse` evaluator (`H5`, `DF-01e`):
@@ -671,6 +757,45 @@ pub(crate) fn evaluate_pre_tool_use_with_cortex_home(
         home_dir_opt,
         cortex_home_override,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn payload_has_inline_suppression(
+    harness_opt: Option<HarnessId>,
+    tool_name: &str,
+    payload: &Value,
+    all_files: &[&str],
+    contents: &[&str],
+    patch_texts: &[&str],
+    has_shell_cmd: bool,
+    ctx: &PathContext<'_>,
+) -> bool {
+    let exempt = !all_files.is_empty()
+        && all_files.iter().all(|t| {
+            is_suppression_exempt_non_code_path_ctx(t, ctx)
+                || (!has_shell_cmd
+                    && is_suppression_exempt_runtime_artifact(
+                        harness_opt,
+                        t,
+                        tool_name,
+                        payload,
+                        ctx.home_dir,
+                    ))
+        });
+    !exempt
+        && contents.iter().any(|c| {
+            if all_files.is_empty() {
+                contains_inline_suppression_comment(c)
+            } else if patch_texts.contains(c) {
+                !cortex_core::scan_diff_for_added_suppressions(c).is_empty()
+                    || contains_inline_suppression_comment(c)
+            } else {
+                all_files.iter().any(|t| {
+                    !is_suppression_exempt_non_code_path_ctx(t, ctx)
+                        && cortex_core::suppression_scan::text_has_inline_suppression_comment_for_path(t, c)
+                })
+            }
+        })
 }
 
 fn evaluate_pre_tool_use_inner(
@@ -740,6 +865,15 @@ fn evaluate_pre_tool_use_inner(
             )
         };
         if let Some(dec) = phase1 {
+            if dec.blocked_by.as_deref() == Some("guardrail_guidance") {
+                return evaluate_tier2_grant_phase2_or_guidance(
+                    ws_root,
+                    payload,
+                    &cortex_home_res,
+                    &candidates,
+                    Some(dec),
+                );
+            }
             return dec;
         }
         return evaluate_tier2_grant_phase2(
@@ -771,23 +905,16 @@ fn evaluate_pre_tool_use_inner(
         &mut shell_cmds, &loaded_policy.policy,
     );
 
+    let mut deferred_guidance: Option<PreToolUseDecision> = None;
     let mut extracted_patch_paths = Vec::new();
     for &p_txt in &patch_texts {
         match extract_unified_patch_target_paths_for_ws(p_txt, ws_root) {
             Ok(found) if found.is_empty() && targets.is_empty() => {
-                return PreToolUseDecision::deny_with_diag(
-                    "guard.patch.missing-target",
-                    None,
-                    "POLICY_TAMPER_DETECTED: [rule=guard.patch.missing-target] patch/diff payload missing target file headers. Do NOT attempt workarounds; ask the human user to apply changes in their terminal.",
-                );
+                let _ = merge_phase1_decision(&mut deferred_guidance, deny_patch_missing_target());
             }
             Ok(found) => extracted_patch_paths.extend(found),
             Err(reason) => {
-                return PreToolUseDecision::deny_with_diag(
-                    "guard.patch.quoted-header",
-                    None,
-                    with_rule_prefix("guard.patch.quoted-header", reason),
-                );
+                let _ = merge_phase1_decision(&mut deferred_guidance, deny_patch_quoted_header(reason));
             }
         }
     }
@@ -804,39 +931,20 @@ fn evaluate_pre_tool_use_inner(
     }
     let ctx = PathContext::new_with_policy(ws_root, home_dir_opt, loaded_policy.policy);
 
-    // Phase 1A: Language-aware inline suppression check (zero `--once` consumption on denial; `H3`).
-    let exempt = !all_files.is_empty()
-        && all_files.iter().all(|t| {
-            is_suppression_exempt_non_code_path_ctx(t, &ctx)
-                || (!has_shell_cmd
-                    && is_suppression_exempt_runtime_artifact(
-                        harness_opt,
-                        t,
-                        tool_name,
-                        payload,
-                        ctx.home_dir,
-                    ))
-        });
-    let has_suppression = !exempt
-        && contents.iter().any(|c| {
-            if all_files.is_empty() {
-                contains_inline_suppression_comment(c)
-            } else if patch_texts.contains(c) {
-                !cortex_core::scan_diff_for_added_suppressions(c).is_empty()
-                    || contains_inline_suppression_comment(c)
-            } else {
-                all_files.iter().any(|t| {
-                    !is_suppression_exempt_non_code_path_ctx(t, &ctx)
-                        && cortex_core::suppression_scan::text_has_inline_suppression_comment_for_path(t, c)
-                })
-            }
-        });
-    if has_suppression {
-        return PreToolUseDecision::deny_with_diag(
+    if payload_has_inline_suppression(
+        harness_opt,
+        tool_name,
+        payload,
+        &all_files,
+        &contents,
+        &patch_texts,
+        has_shell_cmd,
+        &ctx,
+    ) {
+        return deny_suppression_block(
             "guard.suppression.inline-comment",
-            None,
             concat!(
-                "SUPPRESSION_BYPASS_REQUIRES_APPROVAL: [rule=guard.suppression.inline-comment] inline // cortex-",
+                "inline // cortex-",
                 "ignore and // ast-grep-",
                 "ignore comments are forbidden without human approval. Do NOT attempt workarounds; fix the underlying code defect or ask the human user for review."
             ),
@@ -845,13 +953,6 @@ fn evaluate_pre_tool_use_inner(
 
     // Phase 1B: Multi-target classification across ALL files, dir_targets, search sweeps, and shell commands.
     let mut candidates: Vec<Tier2Candidate> = Vec::new();
-
-    if read_only
-        && !has_shell_cmd
-        && let Some(dec) = evaluate_read_only_search_sweep(tool_name, args, &ctx)
-    {
-        return dec;
-    }
 
     let has_rel_target = all_files.iter().any(|t| is_relative_target_str(t))
         || dir_targets.iter().any(|d| is_relative_target_str(d));
@@ -903,6 +1004,14 @@ fn evaluate_pre_tool_use_inner(
         return dec;
     }
 
+    if read_only
+        && !has_shell_cmd
+        && let Some(dec) = evaluate_read_only_search_sweep(tool_name, args, &ctx)
+        && let Some(hard) = merge_phase1_decision(&mut deferred_guidance, dec)
+    {
+        return hard;
+    }
+
     for cmd_str in &shell_cmds {
         if let Some(dec) = collect_shell_command_phase1(
             cmd_str,
@@ -914,10 +1023,17 @@ fn evaluate_pre_tool_use_inner(
             &home_roots,
             cortex_home_opt,
             &mut candidates,
-        ) {
-            return dec;
+        ) && let Some(hard) = merge_phase1_decision(&mut deferred_guidance, dec)
+        {
+            return hard;
         }
     }
 
-    evaluate_tier2_grant_phase2(ws_root, payload, &cortex_home_res, &candidates)
+    evaluate_tier2_grant_phase2_or_guidance(
+        ws_root,
+        payload,
+        &cortex_home_res,
+        &candidates,
+        deferred_guidance,
+    )
 }

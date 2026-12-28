@@ -158,6 +158,7 @@ fn confined_path_hit(tok: String) -> ShellTargetHit {
         intent: ScanIntent::ReadOnly,
         non_grantable_reason: Some("workspace_confined_cli_path"),
         is_dir_target: false,
+        allow_glob_guidance: false,
     }
 }
 
@@ -182,6 +183,7 @@ fn check_ro_single_confined(
             intent: ScanIntent::ReadOnly,
             non_grantable_reason: None,
             is_dir_target: false,
+            allow_glob_guidance: false,
         });
     }
     (!is_workspace_confined_path(val, eff_cwd, ctx)).then(|| confined_path_hit(val.to_string()))
