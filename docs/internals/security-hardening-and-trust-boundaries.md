@@ -1,10 +1,10 @@
 # CORTEX-OS Security Hardening & Trust Boundaries
 
 > [!NOTE]
-> **Who this is for:** Security engineers, auditors, and contributors reviewing CORTEX-OS's threat model, `#![forbid(unsafe_code)]` FFI isolation (`crates/cortex-sys`), 4-tier path protection, shell lexer, OS peer ancestry, and sandbox defenses. For a high-level introduction, start with [How CORTEX-OS Works](./how-cortex-os-works.md).
+> **Who this is for:** Security engineers, auditors, and contributors reviewing CORTEX-OS's threat model, `#![forbid(unsafe_code)]` FFI isolation (`crates/cortex-sys`), 4-tier path protection, shell lexer, OS peer ancestry, and sandbox defenses. For a high-level introduction, start with [How CORTEX-OS Works](../how-it-works.md).
 
 - **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
-- **Navigation:** [Home (`README.md`)](../README.md) · [Docs Index](./README.md) · [Team Governance](./team-and-multi-discipline-governance.md) · [Architecture](./architecture-and-internals.md) · [Integrations & Isolation](./integrations-and-isolation.md) · [Security Policy](../SECURITY.md)
+- **Navigation:** [Home (`README.md`)](../../README.md) · [Docs Index](../README.md) · [Team Governance](./team-and-multi-discipline-governance.md) · [Architecture](./architecture-and-internals.md) · [Integrations & Isolation](./integrations-and-isolation.md) · [Security Policy](../../SECURITY.md)
 
 ---
 
@@ -262,7 +262,7 @@ Every local mutating governance command (`cortex approve`, `cortex reject`, `cor
 
 ## 8. Governing ADRs & Related SSOT Guides
 
-- **Governing Architecture Decision Records:** Complete index of all sealed `ADR-0001..ADR-20261227-E037AA` records lives in [Sealed Architecture Decision Records](./README.md#sealed-architecture-decision-records).
+- **Governing Architecture Decision Records:** Complete index of all sealed `ADR-0001..ADR-20261227-E037AA` records lives in [Sealed Architecture Decision Records](../README.md#sealed-architecture-decision-records).
 - **Org Governance, `policy.lock.json` v1.3 (`15` Controls & Ratchet) & `ADR-0004` RBAC:** See [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) (including `parent_controls_floor`, glob-subsumption ratchet, raw-JSON anti-smuggling, and mandatory `CORTEX_CI_IMAGE` rollout order).
 - **CLI Subcommands, Flags & Environment Variables (`cortex policy`, `cortex grant`, `--restart-service`, `CORTEX_EMBEDDER`):** See [Features & CLI Reference](./features-and-cli-guide.md).
 - **6-Harness Layouts, Runtime Allowlists, OS Sandboxes & `DOC-01..DOC-14` Matrix:** See [Integrations & Isolation](./integrations-and-isolation.md).

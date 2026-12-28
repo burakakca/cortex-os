@@ -25,7 +25,7 @@ flowchart LR
 2. **Protects your workspace before tools run:** Fast (`< 15 ms`) local hooks block secret reads (`.env*`), prevent edits to safety configs, and stop agents from approving their own rules—humans confirm permanent rules with a quick 4-digit terminal PIN.
 3. **Enforces decisions in Pull Requests:** A fast CI gate (`cortex ci-check`) catches net-new rule breaks and lint suppressions, links failures back to the governing ADR, and tolerates old legacy code you merely moved or renamed.
 
-*New to CORTEX-OS? Start with the 5-minute conceptual tour in [How CORTEX-OS Works](docs/how-cortex-os-works.md) or copy-paste recipes in [Everyday Workflows](docs/everyday-workflows.md).*
+*New to CORTEX-OS? Start with the 5-minute conceptual tour in [How CORTEX-OS Works](docs/how-it-works.md) or copy-paste recipes in [Everyday Workflows](docs/everyday-workflows.md).*
 
 ---
 
@@ -38,7 +38,7 @@ flowchart LR
 | **Silent lint suppressions & refactor noise in CI** | Agents add `// ast-grep-ignore` to pass CI, while strict linters fail PRs over moved legacy code. | Stateless `cortex ci-check` blocks net-new inline suppressions and policy tampering, attributes every failure to its governing ADR, and tolerates moved or renamed legacy code in diffs. |
 | **Mixed-agent teams** | Native memory and permissions stay locked inside one vendor's IDE or CLI. | One shared local memory store, hook contract, and PR gate across **Claude Code**, **Cursor**, **Google Antigravity**, **OpenCode**, and **Pi**. |
 
-*Comparing with `Mem0`, `Zep`/`Graphiti`, `Letta`, `Basic Memory`, `claude-mem`, `Semgrep`, `ast-grep`, or native hooks? See [How CORTEX-OS Compares to Alternatives](docs/product-overview-and-getting-started.md#3-how-cortex-os-compares-to-alternatives) (including when **not** to use CORTEX-OS).*
+*Comparing with `Mem0`, `Zep`/`Graphiti`, `Letta`, `Basic Memory`, `claude-mem`, `Semgrep`, `ast-grep`, or native hooks? See [How CORTEX-OS Compares to Alternatives](docs/getting-started.md#2-how-cortex-os-compares-to-alternatives) (including when **not** to use CORTEX-OS).*
 
 ---
 
@@ -50,7 +50,7 @@ Install a SHA-256-verified release binary for macOS (`arm64` / `x86_64`) or Linu
 curl -fsSL https://raw.githubusercontent.com/burakakca/cortex-os/main/scripts/install.sh | sh
 ```
 
-*(Building from source or checking supported platforms? See [Getting Started](docs/product-overview-and-getting-started.md#step-1-canonical-installation--daemon-startup) and [Contributing](CONTRIBUTING.md).)*
+*(Building from source or checking supported platforms? See [Getting Started](docs/getting-started.md#step-1-canonical-installation--daemon-startup) and [Contributing](CONTRIBUTING.md). Run `cortex --help` for the 10 everyday core commands, or `cortex --help --all` for all 36 commands.)*
 
 ### Rung 1 — Zero-Write ADR Drift Check (`30 sec`, zero config)
 
@@ -115,7 +115,7 @@ Start solo with zero extra ceremony. When your team scales, opt into folder-scop
 
 - **Maintainer RBAC & Multi-Sig Quorum:** Domain-scoped approval rules, vetoes, and Ed25519 SSHSIG multi-sig verification configured in `_genesis/maintainers.toml`.
 - **Policy Ratchets:** Monotonic `policy.lock.json` checksums preventing weakened rule severities or path protections in PRs.
-- **Self-Hosted Sync:** End-to-end encrypted `cortex relay serve` + `cortex sync` with zero third-party cloud account. See [Team & Multi-Discipline Governance](docs/team-and-multi-discipline-governance.md).
+- **Self-Hosted Sync:** End-to-end encrypted `cortex relay serve` + `cortex sync` with zero third-party cloud account. See [CI Governance & Team Setup](docs/ci-and-teams.md).
 
 </details>
 
@@ -123,7 +123,7 @@ Start solo with zero extra ceremony. When your team scales, opt into folder-scop
 
 ## See It in Action (Real Output on This Repo)
 
-CORTEX-OS runs on its own repository—auditing 70 ADRs, marking 10 with **`Enforced in CI`** badges, and attributing CI rule violations directly back to their governing ADR.
+CORTEX-OS runs on its own repository—auditing 71 ADRs, marking 10 with **`Enforced in CI`** badges, and attributing CI rule violations directly back to their governing ADR.
 
 <details>
 <summary>View terminal showcase: <code>cortex adr health</code>, <code>cortex adr site</code>, and ADR-attributed <code>cortex ci-check</code></summary>
@@ -180,20 +180,15 @@ Your codebase, SQLite memory, and code symbol graphs stay on your workstation an
 
 ## Documentation
 
-### Start Here
-- **[How CORTEX-OS Works](docs/how-cortex-os-works.md):** Plain-English 5-minute tour—mental model, what lives in Git vs. `~/.cortex/`, why PIN approval exists, and glossary.
-- **[Product Overview & Getting Started](docs/product-overview-and-getting-started.md):** Tool comparison matrix, installation, onboarding for new and existing repositories, contributor mode, and FAQ.
+### User Guides
+- **[How CORTEX-OS Works](docs/how-it-works.md):** Plain-English 5-minute tour—mental model, what lives in Git vs. `~/.cortex/` (including the planned single `.cortex/` v4 layout), why PIN approval exists, and glossary.
+- **[Getting Started](docs/getting-started.md):** Tool comparison matrix, installation, onboarding for new and existing repositories, contributor mode, and FAQ.
 - **[Everyday Workflows](docs/everyday-workflows.md):** Short copy-paste recipes for teaching rules, sealing ADRs, adding CI rules, handling blocked hooks, and upgrading.
-- **[Hands-On Antigravity Demo Lab](docs/antigravity-demo-reproduction-guide.md):** Step-by-step sample microservice lab exercising every layer end-to-end.
+- **[CI Governance & Team Setup](docs/ci-and-teams.md):** Editor/agent setup, GitHub Actions PR gate, executable ADRs, multi-sig maintainer approvals, policy locks, and everyday troubleshooting.
 
-### Reference & Team Setup
-- **[Documentation Index & Sealed ADR Registry](docs/README.md):** Full tiered map of every guide and the complete sealed ADR registry.
-- **[Features & Full CLI Reference](docs/features-and-cli-guide.md):** Complete reference for all 46 CLI commands, flags, exit codes, and MCP tools/prompts.
-- **[Integrations, CI Governance & Isolation](docs/integrations-and-isolation.md):** Editor/agent setup, GitHub Actions CI, sandboxes, `cortex service`, `cortex doctor`, and troubleshooting.
-- **[Team & Multi-Discipline Governance](docs/team-and-multi-discipline-governance.md):** Multi-sig ADRs, domain RBAC, vetoes, and locked policy baselines for teams.
-
-### Deep Internals, Security & Releases
-- **[Epistemic Acceptance Gates](docs/epistemic-acceptance-gates.md):** Trust tiers, human approval verification, passive capture filtering, and evaluation benchmarks.
-- **[Architecture & Internal Mechanics](docs/architecture-and-internals.md):** Under-the-hood storage schemas, lock-free memory index, local embeddings, hybrid retrieval, and encrypted relay.
-- **[Security Hardening & Trust Boundaries](docs/security-hardening-and-trust-boundaries.md):** Threat model, memory-safety isolation, and 4-tier path protection mechanics.
-- **[Versioning & Release Architecture](docs/versioning-and-release-architecture.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [License](LICENSE)**
+### Reference, Internals & Architecture
+- **[Documentation Index & Sealed ADR Registry](docs/README.md):** Full map of every guide, v4 roadmap, and the complete sealed ADR registry.
+- **[Features & Full CLI Reference](docs/internals/features-and-cli-guide.md):** Complete reference for all 46 CLI commands (36 visible via `cortex --help --all` + 10 hidden/internal), flags, exit codes, and MCP tools/prompts.
+- **[v4 Single `.cortex/` Directory Roadmap](docs/internals/v4-single-cortex-directory-roadmap.md):** Backward-compatible consolidation plan for `_genesis/`, `_cortex/`, `.cortex/`, `.cortex-pack/`, and `policy.lock.json`.
+- **[Architecture & Internals](docs/internals/architecture-and-internals.md) · [Security Hardening](docs/internals/security-hardening-and-trust-boundaries.md) · [Epistemic Acceptance Gates](docs/internals/epistemic-acceptance-gates.md) · [Integrations & Isolation](docs/internals/integrations-and-isolation.md) · [Team Governance Specs](docs/internals/team-and-multi-discipline-governance.md)**
+- **[Versioning & Release Architecture](docs/internals/versioning-and-release-architecture.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [License](LICENSE)**

@@ -2,8 +2,8 @@
 
 **A 5-minute plain-English tour of what CORTEX-OS is, how its pieces fit together, and what stays on your machine versus in Git.**
 
-- **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
-- **Navigation:** [Home (`README.md`)](../README.md) · [Docs Index](./README.md) · [Getting Started](./product-overview-and-getting-started.md) · [Everyday Workflows](./everyday-workflows.md) · [CLI Reference](./features-and-cli-guide.md)
+- **Version & Schema SSOT:** See [Versioning & Release Architecture](./internals/versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
+- **Navigation:** [Home (`README.md`)](../README.md) · [Docs Index](./README.md) · [Getting Started](./getting-started.md) · [Everyday Workflows](./everyday-workflows.md) · [CI & Teams](./ci-and-teams.md)
 
 ---
 
@@ -66,6 +66,8 @@ A common first question is *"what files will CORTEX-OS put in my repository, and
 
 > [!NOTE]
 > **Zero-write trial first:** You don't have to add any of those files to try CORTEX-OS. Running `cortex adr health --vanilla` or `cortex adr site --vanilla` on an existing repo inspects your ADRs read-only without creating a single file or opening a database.
+>
+> **Planned v4 simplification:** The v4 roadmap consolidates `_genesis/`, `_cortex/`, `.cortex/`, `.cortex-pack/`, and `policy.lock.json` into a single `.cortex/` directory with backward-compatible reads for existing v3 repositories. See the [v4 Single `.cortex/` Directory Roadmap](./internals/v4-single-cortex-directory-roadmap.md).
 
 ---
 
@@ -82,7 +84,7 @@ CORTEX-OS separates **proposing** from **approving**:
 
 ## 5. Solo Developer vs. Team Mode (Start Small)
 
-You only adopt the layers you actually need:
+You only adopt the layers you actually need—and `cortex --help` keeps your day-to-day CLI focused on the 10 core commands (`init`, `inbox`, `approve`, `decide`, `adr`, `lint`, `ci-check`, `doctor`, `tui`, `upgrade`), while `cortex --help --all` reveals advanced and team commands when you grow into them:
 
 1. **Try read-only (`30 sec`):** Run `cortex adr health --vanilla` and `cortex adr site --vanilla` on an existing ADR folder to find dead file links, stale docs, and broken references.
 2. **Solo with AI guardrails (`2 min`):** Run `cortex init --target <your-tool>` to enable secret/config protection and human-verified memory across sessions.
@@ -108,6 +110,7 @@ You only adopt the layers you actually need:
 
 ## Where to Go Next
 
-- **Ready to install and try it?** Follow [Product Overview & Getting Started](./product-overview-and-getting-started.md).
+- **Ready to install and try it?** Follow [Getting Started](./getting-started.md).
 - **Want short copy-paste recipes for daily tasks?** See [Everyday Workflows](./everyday-workflows.md).
-- **Want to browse every guide or deep internal spec?** Visit the [Documentation Index](./README.md).
+- **Setting up GitHub Actions CI or a multi-developer team?** Read [CI & Teams](./ci-and-teams.md).
+- **Want the full command reference or deep internals?** Visit the [Documentation Index](./README.md).

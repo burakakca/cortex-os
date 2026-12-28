@@ -54,7 +54,7 @@ use std::path::Path;
 pub const SARIF_SCHEMA_URI: &str = "https://json.schemastore.org/sarif-2.1.0.json";
 pub const SARIF_VERSION: &str = "2.1.0";
 pub const CORTEX_INFORMATION_URI: &str =
-    "https://github.com/burakakca/cortex-os/blob/main/docs/integrations-and-isolation.md";
+    "https://github.com/burakakca/cortex-os/blob/main/docs/ci-and-teams.md";
 pub const CORTEX_SARIF_FINGERPRINT_KEY: &str = "cortex/v1";
 pub const MAX_SARIF_SHORT_DESCRIPTION_CHARS: usize = 1024;
 pub const MOVED_SYMBOL_SARIF_RULE_ID: &str = "CORTEX-MOVED-SYMBOL-CANDIDATE";

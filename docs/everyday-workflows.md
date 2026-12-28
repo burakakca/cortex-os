@@ -2,8 +2,11 @@
 
 **Short, copy-paste recipes for the six tasks you will actually do day-to-day with CORTEX-OS.**
 
-- **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
-- **Navigation:** [Home (`README.md`)](../README.md) · [How CORTEX-OS Works](./how-cortex-os-works.md) · [Getting Started](./product-overview-and-getting-started.md) · [Docs Index](./README.md) · [CLI Reference](./features-and-cli-guide.md)
+- **Version & Schema SSOT:** See [Versioning & Release Architecture](./internals/versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
+- **Navigation:** [Home (`README.md`)](../README.md) · [How It Works](./how-it-works.md) · [Getting Started](./getting-started.md) · [CI & Teams](./ci-and-teams.md) · [Docs Index](./README.md)
+
+> [!TIP]
+> Run `cortex --help` any time to see the 10 everyday core commands (`init`, `inbox`, `approve`, `decide`, `adr`, `lint`, `ci-check`, `doctor`, `tui`, `upgrade`), or `cortex --help --all` to see all 36 commands including team and advanced tools.
 
 ---
 
@@ -48,7 +51,7 @@ Use an Architecture Decision Record (`docs/adr/`) for major, hard-to-reverse cho
    ```
    CORTEX-OS shows a review card, asks for your 4-digit PIN, writes the integrity stamp, and syncs local memory immediately.
 
-*(For multi-person teams using maintainer SSH signatures, amendments, or conflict declarations, see [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md).)*
+*(For multi-person teams using maintainer SSH signatures, amendments, or conflict declarations, see [CI & Teams](./ci-and-teams.md).)*
 
 ---
 
@@ -155,6 +158,6 @@ cortex upgrade --restart-service
 
 ## Need More Detail?
 
-- **All 46 CLI commands, flags, exit codes, and MCP tools:** [Features & Full CLI Reference](./features-and-cli-guide.md)
-- **GitHub Actions CI setup, sandboxes, and troubleshooting:** [Integrations, CI Governance & Isolation](./integrations-and-isolation.md)
-- **Multi-sig ADRs, domain RBAC, and policy lockfiles:** [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md)
+- **GitHub Actions CI, multi-sig teams & troubleshooting:** [CI & Teams](./ci-and-teams.md)
+- **Full 46-command CLI reference & MCP tools:** [Features & Full CLI Reference](./internals/features-and-cli-guide.md)
+- **Deep internals, threat model & specs:** [Documentation Index](./README.md)
