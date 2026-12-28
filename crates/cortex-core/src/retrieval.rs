@@ -1,6 +1,6 @@
 //! FTS5 query sanitizer, single-query `JOIN` BOLA/quarantine/`egress_mode` isolation,
 //! bounded `2-hop` graph expansion, parameterless Hybrid RRF (`k = 60`), `LRU-4096` cache,
-//! and CSPRNG XML envelope formatting (`AC-01.2`, `AC-01.4`).
+//! and CSPRNG XML envelope formatting.
 
 #![forbid(unsafe_code)]
 
@@ -253,8 +253,8 @@ pub fn execute_hybrid_recall_with_options(
     .map(|(resp, _)| resp)
 }
 
-/// Path-aware hybrid recall supporting both [`PathGlobScopeMode::StrictFilter`] (explicit
-/// structured IDE/CLI/MCP `active_paths`) and [`PathGlobScopeMode::BoostOnly`] (prose-inferred
+/// Path-aware hybrid recall supporting both [`crate::path_globs::PathGlobScopeMode::StrictFilter`] (explicit
+/// structured IDE/CLI/MCP `active_paths`) and [`crate::path_globs::PathGlobScopeMode::BoostOnly`] (prose-inferred
 /// fallback paths: `1.25x` match boost with zero out-of-scope exclusion).
 #[allow(clippy::too_many_arguments)]
 pub fn execute_hybrid_recall_with_path_scope(

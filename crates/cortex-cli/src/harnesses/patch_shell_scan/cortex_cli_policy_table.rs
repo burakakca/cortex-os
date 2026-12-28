@@ -9,7 +9,7 @@
 /// Exact top-level boolean flags declared on `cli::Cli` (plus built-in `-h`/`--help`).
 /// Zero value-taking global flags exist on `Cli` (`ADR-0022` §2.1, locked by CI Clap parity).
 pub(crate) const TOP_LEVEL_ALLOWED_BOOL_FLAGS: &[&str] =
-    &["-V", "--version", "--ast-grep", "-h", "--help"];
+    &["-V", "--version", "--ast-grep", "--all", "-h", "--help"];
 
 /// Conditional top-level `cortex` command groups requiring multi-level subcommand / flag
 /// classification (`ADR-0022` §2.5, synchronized with `host_readonly/exec_and_tail.rs`).
@@ -56,7 +56,7 @@ const JSON_HELP: &[&str] = &["--json", "-h", "--help"];
 pub(crate) const READ_ONLY_SAFE_SPECS: &[ReadOnlyCliSpec] = &[
     ro(
         &["help"],
-        &["-h", "--help"],
+        &["-h", "--help", "--all"],
         &[],
         PositionalPolicy::UnboundedIdent,
         false,

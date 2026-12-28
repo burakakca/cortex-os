@@ -140,7 +140,7 @@ PY
 '''
 
 [tasks.docs-ssot-check]
-description = "Fast zero-build 6-gate anti-drift SSOT verifier across single-file version banner, links/anchors, CHANGELOG.md, CLI commands, sole ADR registry, and manifests"
+description = "Fast zero-build 7-gate anti-drift SSOT verifier across single-file version banner, links/anchors, CHANGELOG.md, CLI commands, sole ADR registry, manifests, and user-doc hygiene"
 run = "python3 scripts/docs-ssot-check.py"
 
 [tasks.check-historical-hashes]
@@ -151,8 +151,12 @@ run = "python3 scripts/check-historical-hashes.py"
 description = "Deterministically extract and archive canonical managed template SHA-256 hashes (with profile tags) into crates/cortex-cli/assets/historical_template_hashes.json"
 run = 'python3 scripts/archive-template-hashes.py "$@"'
 
+[tasks.doc-check]
+description = "Verify zero Rustdoc warnings, broken links, or private intra-doc links across the workspace"
+run = 'RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked'
+
 [tasks.ci-fast]
-description = "Fast local pre-PR gate: docs-ssot-check, check-historical-hashes, check-modularity, zero-unsafe boundary, workspace + slim (--no-default-features) check, and clippy -D warnings"
+description = "Fast local pre-PR gate: docs-ssot-check, check-historical-hashes, check-modularity, zero-unsafe boundary, workspace + slim (--no-default-features) check, clippy -D warnings, and rustdoc -D warnings"
 depends = ["docs-ssot-check", "check-historical-hashes", "check-modularity"]
 run = '''
 set -euo pipefail
@@ -183,6 +187,7 @@ sh -n scripts/install.sh
 cargo check --workspace --all-targets --locked
 cargo check -p cortex-cli --no-default-features --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 echo "ci-fast: OK"
 '''
 
@@ -768,7 +773,7 @@ def atomic_write_text(path: pathlib.Path, content: str) -> None:
 
 def run_pre_release_gates() -> None:
     """Run all deterministic local CI gates prior to mutating release files."""
-    print("release-prep: Running pre-release gates (docs-ssot, check-historical-hashes, check-modularity, zero-unsafe, slim check, clippy, locked tests)...")
+    print("release-prep: Running pre-release gates (docs-ssot, check-historical-hashes, check-modularity, zero-unsafe, slim check, clippy, rustdoc, locked tests)...")
     subprocess.run([sys.executable, "scripts/docs-ssot-check.py"], cwd=root, check=True)
     subprocess.run([sys.executable, "scripts/check-historical-hashes.py"], cwd=root, check=True)
     manifest = tomllib.loads((root / "mise.toml").read_text(encoding="utf-8"))
@@ -820,6 +825,14 @@ def run_pre_release_gates() -> None:
     subprocess.run(
         ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"],
         cwd=root,
+        check=True,
+    )
+    doc_env = os.environ.copy()
+    doc_env["RUSTDOCFLAGS"] = "-D warnings"
+    subprocess.run(
+        ["cargo", "doc", "--workspace", "--no-deps", "--locked"],
+        cwd=root,
+        env=doc_env,
         check=True,
     )
     test_env = os.environ.copy()
@@ -954,7 +967,7 @@ run_pre_release_gates()
 
 if dry_run:
     print("release-prep (--dry-run): Pre-release gates passed. Planned mutations (NOT applied):")
-    print("  Files  : Cargo.toml, Cargo.lock, CHANGELOG.md, Dockerfile.ci, docs/versioning-and-release-architecture.md, crates/cortex-cli/assets/historical_template_hashes.json")
+    print("  Files  : Cargo.toml, Cargo.lock, CHANGELOG.md, Dockerfile.ci, docs/internals/versioning-and-release-architecture.md, crates/cortex-cli/assets/historical_template_hashes.json")
     print("  Archive: ensure previous tag archived + archive v" + new_ver + " canonical template hashes (via scripts/archive-template-hashes.py)")
     print("  Build  : ./target/release/cortex (no premature commit or tag)")
     print(f"  Next   : install binary -> `cortex upgrade --restart-service` in /dev/tty -> `mise run release-finalize` (single DCO commit + single tag v{new_ver})")
@@ -1027,7 +1040,7 @@ canonical_banner = (
     f'`user_version = {user_ver}`, '
     f'`policy.lock.json` `schema_version = "{policy_ver}"`)'
 )
-for doc_path in (root / "docs" / "versioning-and-release-architecture.md",):
+for doc_path in (root / "docs" / "internals" / "versioning-and-release-architecture.md",):
     if not doc_path.is_file():
         sys.exit(f"ERROR: Missing version-SSOT doc {doc_path.relative_to(root).as_posix()}")
     doc_text = doc_path.read_text(encoding="utf-8")
@@ -1124,14 +1137,14 @@ print(
     "  1. Install rebuilt binary: cargo install --path crates/cortex-cli --locked --force\n"
     "  2. Run `cortex upgrade --restart-service` in a human /dev/tty (converges plugin.json + all managed.lock.json entries to v"
     f"{new_ver} with zero *.cortex-merge sidecars)\n"
-    f"  3. Run `mise run release-finalize` (verifies 6/6 docs-ssot-check + check-historical-hashes + zero *.cortex-merge, "
+    f"  3. Run `mise run release-finalize` (verifies 7/7 docs-ssot-check + check-historical-hashes + zero *.cortex-merge, "
     f"creates single DCO commit + single annotated tag v{new_ver} with zero `git tag -f`, rebuilds on tagged HEAD so CORTEX_GIT_SHA matches v{new_ver}, and passes version-check)"
 )
 PY
 '''
 
 [tasks.release-finalize]
-description = "Stage 2 single-commit release finalizer: verify 6/6 docs-ssot-check + check-historical-hashes + zero *.cortex-merge, create single DCO commit + annotated tag vX.Y.Z (zero git tag -f), rebuild cleanly on tagged HEAD, verify CORTEX_GIT_SHA + doctor + version-check"
+description = "Stage 2 single-commit release finalizer: verify 7/7 docs-ssot-check + check-historical-hashes + zero *.cortex-merge, create single DCO commit + annotated tag vX.Y.Z (zero git tag -f), rebuild cleanly on tagged HEAD, verify CORTEX_GIT_SHA + doctor + version-check"
 usage = 'flag "--dry-run" help="Run all finalization verifications and print planned commit/tag without mutating Git"'
 run = '''
 python3 - "$@" <<'PY'
@@ -1184,8 +1197,8 @@ for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=Fals
 if sidecars:
     sys.exit(f"ERROR: Unresolved *.cortex-merge sidecar(s) present: {', '.join(sidecars)}")
 
-# Run 6/6 docs-ssot-check, historical hash catalog + archive parity, and modularity ratchet BEFORE committing.
-print(f"release-finalize: Verifying 6/6 docs-ssot-check, check-historical-hashes, archive-template-hashes --check, and check-modularity for {tag_name}...")
+# Run 7/7 docs-ssot-check, historical hash catalog + archive parity, and modularity ratchet BEFORE committing.
+print(f"release-finalize: Verifying 7/7 docs-ssot-check, check-historical-hashes, archive-template-hashes --check, and check-modularity for {tag_name}...")
 subprocess.run([sys.executable, "scripts/docs-ssot-check.py"], cwd=root, check=True)
 subprocess.run([sys.executable, "scripts/check-historical-hashes.py"], cwd=root, check=True)
 subprocess.run(

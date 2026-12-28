@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast zero-build 6-gate anti-drift SSOT verifier for CORTEX-OS."""
+"""Fast zero-build 7-gate anti-drift SSOT verifier for CORTEX-OS."""
 from __future__ import annotations
 
 import json
@@ -17,6 +17,18 @@ EXTERNAL_SCHEME_RE = re.compile(r"^(?:https?|mailto|tel|ftp|data|javascript):", 
 FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 FENCE_CLOSE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
 INLINE_CODE_RE = re.compile(r"(?<!\\)((?:\\\\)*)(?<!`)(`+)(?!`).+?(?<!`)\2(?!`)")
+TOP_LEVEL_USER_GUIDES = (
+    "how-it-works.md",
+    "getting-started.md",
+    "everyday-workflows.md",
+    "ci-and-teams.md",
+)
+ALLOWED_TOP_LEVEL_DOCS = {"README.md", *TOP_LEVEL_USER_GUIDES}
+BANNED_USER_DOC_CODE_RE = re.compile(
+    r"\b(?:DF-[A-Za-z0-9-]+|TM-\d+|DOC-\d+|CXSNAP\d+|CXEMB\d+|EP-\d+|AC-\d+|MF-V\d+-\d+|EXO-V\d+-\d+|P[12]-[A-Z0-9]+|GAP-\d+|DC-\d+|H(?:[3-9]|1\d)|StatelessZeroDb|SqliteOnlyZeroModel|LazyStatefulAllowed|CommandInitPolicy|O_NOFOLLOW)\b"
+    r"|(?:`|\(|\[|,\s*)(?:C[1-9]|M[5-9])(?=`|\)|\]|,)"
+)
+BANNED_USER_DOC_RS_RE = re.compile(r"\b[a-z0-9_]+\.rs\b")
 RUST_LIT_PATTERN = r'(?<![A-Za-z0-9_])(?:br|cr|r)(#*)"|"(?:\\.|[^"\\])*"|\'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^\'\\])\''
 RUST_LIT_RE = re.compile(RUST_LIT_PATTERN, re.S)
 RUST_TOK_RE = re.compile(rf"//[^\n]*|/\*|{RUST_LIT_PATTERN}", re.S)
@@ -343,8 +355,14 @@ def main() -> int:
     if not cli_commands:
         fail(cli_path, 1, "SSOT", "no Commands variants parsed from crates/cortex-cli/src/cli.rs")
 
-    discovered_docs = sorted((root / "docs").glob("*.md")) if (root / "docs").is_dir() else []
-    versioning_doc = root / "docs" / "versioning-and-release-architecture.md"
+    top_docs = sorted((root / "docs").glob("*.md")) if (root / "docs").is_dir() else []
+    internal_docs = (
+        sorted((root / "docs" / "internals").glob("*.md"))
+        if (root / "docs" / "internals").is_dir()
+        else []
+    )
+    discovered_docs = [*top_docs, *internal_docs]
+    versioning_doc = root / "docs" / "internals" / "versioning-and-release-architecture.md"
     ssot_banner_docs = (versioning_doc,)
     pointer_docs = list(dict.fromkeys(
         p for p in (root / "CONTRIBUTING.md", root / "docs" / "README.md", *discovered_docs)
@@ -382,12 +400,12 @@ def main() -> int:
         for line_no, line in iter_non_fenced_lines(root_readme_doc):
             cleaned_line = INLINE_CODE_RE.sub(lambda m: m.group(1) + " ", line)
             if banner_re.search(cleaned_line):
-                fail(root_readme_doc, line_no, "G1-BANNER", "version sprawl forbidden: only docs/versioning-and-release-architecture.md may carry '**Product / Schema Version:**'")
+                fail(root_readme_doc, line_no, "G1-BANNER", "version sprawl forbidden: only docs/internals/versioning-and-release-architecture.md may carry '**Product / Schema Version:**'")
             for tgt in extract_links_from_line(line):
                 if not EXTERNAL_SCHEME_RE.match(tgt) and resolve_link(root, root_readme_doc, tgt)[0] == versioning_res:
                     has_versioning_link = True
         if not has_versioning_link:
-            fail(root_readme_doc, 1, "G1-BANNER", "README.md must link to docs/versioning-and-release-architecture.md")
+            fail(root_readme_doc, 1, "G1-BANNER", "README.md must link to docs/internals/versioning-and-release-architecture.md")
 
     for doc in pointer_docs:
         if not doc.is_file():
@@ -397,7 +415,7 @@ def main() -> int:
         for line_no, line in iter_non_fenced_lines(doc):
             cleaned_line = INLINE_CODE_RE.sub(lambda m: m.group(1) + " ", line)
             if banner_re.search(cleaned_line):
-                fail(doc, line_no, "G1-BANNER", "version sprawl forbidden: only docs/versioning-and-release-architecture.md may carry '**Product / Schema Version:**'")
+                fail(doc, line_no, "G1-BANNER", "version sprawl forbidden: only docs/internals/versioning-and-release-architecture.md may carry '**Product / Schema Version:**'")
         for idx, line in enumerate(top, 1):
             if re.search(r"\bin\s+preparation\b", line, re.I):
                 fail(doc, idx, "G1-BANNER", "stale 'in preparation' version banner phrase in lines 1-25")
@@ -466,10 +484,10 @@ def main() -> int:
         if not re.search(rf"(?:\buser_version\s*=\s*{user_ver}\b|\bMigration\s+v{user_ver}\b)", cl_intro):
             fail(cl_path, 1, "G3-CHANGELOG", f"top 25 lines missing 'user_version = {user_ver}' or 'Migration v{user_ver}'")
 
-    # G4-CLI: Every `pub enum Commands` variant documented in features-and-cli-guide.md
-    cli_guide = root / "docs" / "features-and-cli-guide.md"
+    # G4-CLI: Every `pub enum Commands` variant documented in docs/internals/features-and-cli-guide.md
+    cli_guide = root / "docs" / "internals" / "features-and-cli-guide.md"
     if not cli_guide.is_file():
-        fail(cli_guide, 1, "G4-CLI", "docs/features-and-cli-guide.md is missing")
+        fail(cli_guide, 1, "G4-CLI", "docs/internals/features-and-cli-guide.md is missing")
     else:
         guide_text = cli_guide.read_text(encoding="utf-8")
         for ident, cmd, cli_line in cli_commands:
@@ -605,19 +623,48 @@ def main() -> int:
                             if m.group(2) != rt_channel:
                                 fail(wf_path, idx, "G6-MANIFESTS", f"{m.group(1)}={m.group(2)} != rust-toolchain.toml ({rt_channel})")
 
+    # G7-USER-DOC-HYGIENE: Keep top-level docs/ to README.md + 4 crisp user guides and keep
+    # user-facing guides free of internal tracking codes and Rust source file paths.
+    actual_top_docs = {p.name for p in top_docs}
+    for extra in sorted(actual_top_docs - ALLOWED_TOP_LEVEL_DOCS):
+        fail(
+            root / "docs" / extra,
+            1,
+            "G7-USER-DOC-HYGIENE",
+            f"unexpected top-level doc 'docs/{extra}'; move internal specs into docs/internals/",
+        )
+    for req_guide in TOP_LEVEL_USER_GUIDES:
+        guide_path = root / "docs" / req_guide
+        if not guide_path.is_file():
+            fail(guide_path, 1, "G7-USER-DOC-HYGIENE", f"missing required top-level user guide 'docs/{req_guide}'")
+            continue
+        for line_no, line in enumerate(guide_path.read_text(encoding="utf-8").splitlines(), 1):
+            if m := BANNED_USER_DOC_CODE_RE.search(line):
+                fail(guide_path, line_no, "G7-USER-DOC-HYGIENE", f"banned internal tracking token '{m.group(0)}' in user-facing guide")
+        for line_no, line in iter_non_fenced_lines(guide_path):
+            if m := BANNED_USER_DOC_RS_RE.search(line):
+                fail(guide_path, line_no, "G7-USER-DOC-HYGIENE", f"internal Rust source filename '{m.group(0)}' in user-facing prose")
+    if root_readme_doc.is_file():
+        for line_no, line in iter_non_fenced_lines(root_readme_doc):
+            if m := BANNED_USER_DOC_CODE_RE.search(line):
+                fail(root_readme_doc, line_no, "G7-USER-DOC-HYGIENE", f"banned internal tracking token '{m.group(0)}' in README.md")
+            if m := BANNED_USER_DOC_RS_RE.search(line):
+                fail(root_readme_doc, line_no, "G7-USER-DOC-HYGIENE", f"internal Rust source filename '{m.group(0)}' in README.md prose")
+
     elapsed = time.monotonic() - t0
     if violations:
         print(f"docs-ssot-check: FAILED ({len(violations)} violation(s) in {elapsed:.3f}s)", file=sys.stderr)
         for v in violations:
             print(f"  {v}", file=sys.stderr)
         return 1
-    print(f"docs-ssot-check: OK (6/6 gates passed in {elapsed:.3f}s)")
+    print(f"docs-ssot-check: OK (7/7 gates passed in {elapsed:.3f}s)")
     print(f"  SSOT version     : v{ws_ver} | schema={schema_ver} (user_version={user_ver}) | policy.lock={policy_ver}")
     print(f"  Living docs      : {len(ssot_banner_docs)} version-SSOT + README.md + {len(pointer_docs)} pointer docs verified (G1)")
     print(f"  Links & anchors  : {checked_links} relative links verified across {len(link_scan_docs)} docs (G2)")
-    print(f"  CLI subcommands  : {len(cli_commands)} Commands variants verified in docs/features-and-cli-guide.md (G4)")
+    print(f"  CLI subcommands  : {len(cli_commands)} Commands variants verified in docs/internals/features-and-cli-guide.md (G4)")
     print(f"  Sealed ADRs      : {len(sealed_adrs)} HUMAN_VERIFIED ADRs in sole registry docs/README.md + README link (G5)")
     print("  Manifests        : Dockerfile.ci, plugin.json, managed.lock.json, mise.toml coherent (G6)")
+    print(f"  User-doc hygiene : README.md + {len(TOP_LEVEL_USER_GUIDES)} top-level user guides clean (G7)")
     return 0
 
 

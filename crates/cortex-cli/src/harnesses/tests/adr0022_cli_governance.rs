@@ -575,6 +575,10 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
         "cortex --version --ast-grep",
         "cortex -V",
         "cortex --help",
+        "cortex --help --all",
+        "cortex --all --help",
+        "cortex -h --all",
+        "cortex help --all",
         "cortex help adr lint",
         "env -C docs/adr cortex adr lint ADR-0019.md",
         "env -- cortex adr lint docs/adr/ADR-0019.md",
@@ -594,6 +598,11 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
     // 2. Full ADR-0022 DENY matrix.
     let deny_cmds = [
         "cortex adr stamp",
+        "cortex --all approve",
+        "cortex --all adr stamp",
+        "cortex --all scip index",
+        "cortex --all=1 --help",
+        "cortex --help --all > /tmp/out",
         "cortex adr stamp --staged --no-db",
         "cortex adr veto",
         "cortex adr supersede ADR-0001 --by ADR-0002",
@@ -800,6 +809,11 @@ fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
     }
     for cmd in [
         "cortex adr stamp",
+        "cortex --all approve",
+        "cortex --all adr stamp",
+        "cortex --all scip index",
+        "cortex --all=1 --help",
+        "cortex --help --all > /tmp/out",
         "cortex adr stamp --staged --no-db",
         "cortex rules pack install foo.pack",
         "cortex ci-check --sarif-out /tmp/x.sarif",

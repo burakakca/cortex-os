@@ -1,5 +1,4 @@
-//! `cortex orchestrate`: Thin Meta-Harness over External `srt` / `container-use` Isolation
-//! (`EP-06`, `AC-06.1`, `AC-06.2`, `MP-V33-01`, `EXO-V33-04`, `QA-Gate` `#L107`, `D12`, `D13`).
+//! `cortex orchestrate`: Thin Meta-Harness over External `srt` / `container-use` Isolation.
 //!
 //! Architecture & Security Invariants:
 //! 1. **Zero Homemade VMM:** Delegates process/filesystem/network isolation to Anthropic `srt`
@@ -15,7 +14,7 @@
 //! 3. **Dirty + Untracked Worktree Snapshot (`GIT_INDEX_FILE`):** Captures both tracked modifications
 //!    and untracked files via a temporary `GIT_INDEX_FILE` (`git add -A && git write-tree`) without
 //!    mutating `.git/index` (even when `.git` is read-only inside the subagent sandbox).
-//! 4. **Pre-Run Ignored `.env*` / Governance Baseline (`QA-Gate` `#L107`):** Records `(rel_path, sha256)`
+//! 4. **Pre-Run Ignored `.env*` / Governance Baseline:** Records `(rel_path, sha256)`
 //!    for any pre-existing `.gitignore`-ignored protected file before Attempt 1 so an untouched local
 //!    `.env.local` causes `0` false positives, while any newly added, modified, deleted, or symlinked
 //!    ignored `.env*` / `.agents/**` / `.opencode/**` / `.pi/**` file halts immediately with `EXIT 78`.

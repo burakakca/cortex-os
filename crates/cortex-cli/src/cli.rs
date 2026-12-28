@@ -44,6 +44,10 @@ pub struct Cli {
     #[arg(long = "ast-grep", global = false)]
     pub ast_grep: bool,
 
+    /// Show all commands (including advanced and team commands) when used with `--help`.
+    #[arg(long = "all", global = false)]
+    pub all: bool,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }

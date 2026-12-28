@@ -1,5 +1,5 @@
 //! EARS (Easy Approach to Requirements Syntax) Markdown Parser and `PROVISIONAL`
-//! ADR Generator (`P1-DEVFLOW`, `spec-to-adr`).
+//! ADR Generator (`spec-to-adr`).
 //!
 //! Guarantees:
 //! 1. **Fenced Code Block Isolation:** Any EARS-like syntax inside ```` ``` ```` or `~~~`
@@ -325,10 +325,10 @@ fn yaml_escape_double_quoted(raw: &str) -> String {
     out
 }
 
-/// Infer ADR [`Reversibility`] against an **on-disk** workspace [`Constitution`] (`DF-314-33`):
+/// Infer ADR [`Reversibility`] against an **on-disk** workspace [`Constitution`]:
 /// escalates to [`Reversibility::OneWayDoor`] when the EARS specification explicitly references
 /// a `one_way_door` axiom ID (on strict UID token boundaries) or matches a `one_way_door` axiom
-/// or `STRICT` `guardian_watch` boundary via [`crate::exocortex_cognitive`]; otherwise returns
+/// or `STRICT` `guardian_watch` boundary via `exocortex_cognitive`; otherwise returns
 /// [`Reversibility::TwoWayDoor`].
 pub fn infer_ears_reversibility_from_constitution(
     spec_title: &str,

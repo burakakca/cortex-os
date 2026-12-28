@@ -1,8 +1,8 @@
-//! AX-001 6-step transactional `cortex upgrade` apply orchestrator (`ADR-0001`, `ADR-0018`).
+//! Transactional `cortex upgrade` apply orchestrator (`ADR-0001`, `ADR-0018`).
 //!
 //! Data structures live in [`crate::upgrade::types`], read-only preflight helpers in
-//! [`crate::upgrade::preflight`], planning in [`crate::upgrade::planner`], Step 4b policy-lock
-//! re-seal in [`crate::upgrade::policy_reseal`], and `--adopt`/`--rollback` in
+//! [`crate::upgrade::preflight`], planning in [`crate::upgrade::planner`], policy-lock
+//! re-seal in `upgrade::policy_reseal`, and `--adopt`/`--rollback` in
 //! [`crate::upgrade::adopt`]. All public symbols are re-exported here for backwards compatibility.
 
 #![forbid(unsafe_code)]

@@ -1,5 +1,4 @@
-//! `Tier 2` `scip_path_assertion` Multi-Hop Cross-File Reachability Engine (`RISK-019-SCIP`,
-//! `AC-05.2`, Mimari Plan §6.3).
+//! `Tier 2` `scip_path_assertion` Multi-Hop Cross-File Reachability Engine (`RISK-019-SCIP`).
 //!
 //! Evaluates frozen `scip_path_assertion` contracts (`entrypoints` -> `must_reach_any` /
 //! `must_not_reach`, `follow_implementations`, `max_hops <= 5`) across `cortex_code.sqlite`

@@ -175,7 +175,7 @@ pub(crate) fn scan_active_adr_unit_conflicts_for_texts(
     out
 }
 
-/// Zero-model SQLite equivalent of [`scan_active_adr_unit_conflicts_for_texts`] for operator
+/// Zero-model SQLite equivalent of `scan_active_adr_unit_conflicts_for_texts` for operator
 /// `cortex consolidate --stage-shadow` staging without ML model initialization.
 pub fn scan_active_adr_unit_conflicts_in_sqlite(
     conn: &Connection,
@@ -187,7 +187,7 @@ pub fn scan_active_adr_unit_conflicts_in_sqlite(
 
 /// Zero-model single-query SQLite active-ADR physical-unit contradiction scan across multiple
 /// candidate texts (for example a staged shadow candidate plus its top corroborating variant
-/// siblings), enforcing the unified [`MAX_TEACH_ADR_UNIT_CONFLICTS`] (`4`) ceiling across the
+/// siblings), enforcing the unified `MAX_TEACH_ADR_UNIT_CONFLICTS` (`4`) ceiling across the
 /// combined text set (`ADR-20261227-E037AA`).
 pub fn scan_active_adr_unit_conflicts_for_texts_in_sqlite(
     conn: &Connection,

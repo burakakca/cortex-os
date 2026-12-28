@@ -1,5 +1,5 @@
 //! 4-Rule AST Symbol Rename Reconciliation (`Jaccard >= 0.80`) & `Tier 1` Route-Guard AST
-//! Evaluator (`AC-05.2`, Mimari Plan §6.3).
+//! Evaluator.
 //!
 //! Enforces the four frozen rename-reconciliation invariants:
 //! 1. **Short-Wrapper Floor:** Functions/blocks with `ast_nodes < min_ast_nodes (15)` OR

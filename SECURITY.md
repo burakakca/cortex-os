@@ -1,6 +1,6 @@
 # Security Policy
 
-CORTEX-OS is a local-first, single-binary Rust engineering kernel (`#![forbid(unsafe_code)]` across `cortex-core`, `cortex-admin`, and `cortex-cli`, with all OS-FFI `unsafe` calls isolated in `crates/cortex-sys`). Security boundaries, threat models, and trust invariants are documented in [Security Hardening & Trust Boundaries](docs/security-hardening-and-trust-boundaries.md).
+CORTEX-OS is a local-first, single-binary Rust engineering kernel (`#![forbid(unsafe_code)]` across `cortex-core`, `cortex-admin`, and `cortex-cli`, with all OS-FFI `unsafe` calls isolated in `crates/cortex-sys`). Security boundaries, threat models, and trust invariants are documented in [Security Hardening & Trust Boundaries](docs/internals/security-hardening-and-trust-boundaries.md).
 
 ## Supported Versions
 
@@ -28,6 +28,6 @@ To report a vulnerability privately:
 
 ## Security Architecture & Verification
 
-- [Security Hardening & Trust Boundaries](docs/security-hardening-and-trust-boundaries.md)
-- [Epistemic Acceptance Gates & Team ADR Governance](docs/epistemic-acceptance-gates.md)
+- [Security Hardening & Trust Boundaries](docs/internals/security-hardening-and-trust-boundaries.md)
+- [Epistemic Acceptance Gates & Team ADR Governance](docs/internals/epistemic-acceptance-gates.md)
 - [Documentation Index & Sealed ADRs](docs/README.md)

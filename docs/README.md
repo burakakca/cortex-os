@@ -1,45 +1,47 @@
 # CORTEX-OS Documentation Index
 
-- **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
-- **Quick Links:** [Repository Home (`README.md`)](../README.md) · [How It Works](./how-cortex-os-works.md) · [Everyday Workflows](./everyday-workflows.md) · [Contributing](../CONTRIBUTING.md) · [Changelog](../CHANGELOG.md) · [Security Policy](../SECURITY.md)
+- **Version & Schema SSOT:** See [Versioning & Release Architecture](./internals/versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
+- **Quick Links:** [Repository Home (`README.md`)](../README.md) · [How It Works](./how-it-works.md) · [Getting Started](./getting-started.md) · [Everyday Workflows](./everyday-workflows.md) · [CI & Teams](./ci-and-teams.md) · [Contributing](../CONTRIBUTING.md) · [Changelog](../CHANGELOG.md) · [Security Policy](../SECURITY.md)
 
 ---
 
-## 1. Start Here
+## 1. User Guides
 
-New to CORTEX-OS? Read these first—no internal jargon required:
+Start here—four crisp, plain-English guides with zero internal jargon:
 
 | Guide | What You'll Learn |
 | :--- | :--- |
-| [How CORTEX-OS Works](./how-cortex-os-works.md) | 5-minute plain-English tour: core mental model, what lives in Git vs. `~/.cortex/`, why PIN approval exists, and glossary. |
-| [Product Overview & Getting Started](./product-overview-and-getting-started.md) | Tool comparison matrix (including when *not* to use CORTEX-OS), installation, 3-minute quickstarts for new and existing repos, and FAQ. |
+| [How CORTEX-OS Works](./how-it-works.md) | 5-minute plain-English tour: core mental model, what lives in Git vs. `~/.cortex/`, why PIN approval exists, and glossary. |
+| [Getting Started](./getting-started.md) | Tool comparison matrix (including when *not* to use CORTEX-OS), installation, 3-minute quickstarts for new and existing repos, and FAQ. |
 | [Everyday Workflows](./everyday-workflows.md) | Short copy-paste recipes for teaching rules, writing & sealing ADRs, linking CI rules, handling blocked hooks, and upgrading. |
-| [Hands-On Antigravity (`agy`) Demo Lab](./antigravity-demo-reproduction-guide.md) | End-to-end sample microservice workshop exercising hooks, MCP tools, grants, `ci-check`, `orchestrate`, and `upgrade` *(30–45 min hands-on)*. |
+| [CI Governance & Team Setup](./ci-and-teams.md) | Wiring all 5 AI coding tools, GitHub Actions PR gate with SARIF, policy locks, maintainer SSH keys & multi-sig ADRs, self-hosted sync, and troubleshooting. |
 
 ---
 
-## 2. Reference & Team Setup
+## 2. Full Reference, Labs & Roadmap (`docs/internals/`)
 
-Use these when configuring editors, CI pipelines, or multi-developer team repositories:
+Exhaustive CLI/MCP manuals, schemas, hands-on workshops, and planned v4 architecture:
 
-| Guide | What It Covers |
+| Reference | What It Covers |
 | :--- | :--- |
-| [Features & Full CLI Reference](./features-and-cli-guide.md) | Complete reference for all 46 CLI commands, flags, environment variables, exit codes, and MCP tools/prompts. |
-| [Integrations, CI Governance & Isolation](./integrations-and-isolation.md) | Setup for all 5 supported AI coding tools, GitHub Actions CI, OS sandboxes, background daemon service, `cortex doctor`, and troubleshooting. |
-| [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) | Org/repo policy locks (`policy.lock.json`), maintainer SSH keys, domain RBAC, vetoes, multi-sig ADRs, and annotated YAML/TOML schemas. |
+| [Features & Full CLI Reference](./internals/features-and-cli-guide.md) | Complete reference for all 46 CLI commands (10 core in `cortex --help`, 36 visible in `cortex --help --all`, plus 10 hidden/internal), flags, environment variables, exit codes, and MCP tools/prompts. |
+| [Integrations, CI Governance & Isolation](./internals/integrations-and-isolation.md) | Low-level harness layouts, OS sandbox profiles, background daemon lifecycle, full diagnostic matrix, and recovery procedures. |
+| [Team & Multi-Discipline Governance](./internals/team-and-multi-discipline-governance.md) | Org/repo policy locks (`policy.lock.json`), maintainer RBAC, vetoes, multi-sig ADRs, and all 6 annotated YAML/TOML schemas. |
+| [v4 Single `.cortex/` Directory Roadmap](./internals/v4-single-cortex-directory-roadmap.md) | Backward-compatible consolidation plan merging `_genesis/`, `_cortex/`, `.cortex/`, `.cortex-pack/`, and `policy.lock.json` into one `.cortex/` directory. |
+| [Hands-On Antigravity (`agy`) Demo Lab](./internals/antigravity-demo-reproduction-guide.md) | End-to-end sample microservice workshop exercising hooks, MCP tools, grants, `ci-check`, `orchestrate`, and `upgrade` *(30–45 min hands-on)*. |
 
 ---
 
-## 3. Deep Internals, Security & Releases
+## 3. Deep Internals, Security & Releases (`docs/internals/`)
 
 Written for security reviewers, architects, and contributors working on the Rust codebase:
 
-| Guide | What It Covers |
+| Specification | What It Covers |
 | :--- | :--- |
-| [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) | Trust tiers (`PROVISIONAL` → `HUMAN_VERIFIED` → `CONSTITUTIONAL`), human PIN/SSHSIG verification, passive capture filtering, and evaluation suites. |
-| [Architecture & Internal Mechanics](./architecture-and-internals.md) | Under-the-hood SQLite schemas, lock-free RCU memory index (`CXSNAP38`), local embeddings, hybrid retrieval, and encrypted relay internals. |
-| [Security Hardening & Trust Boundaries](./security-hardening-and-trust-boundaries.md) | Threat model, `#![forbid(unsafe_code)]` FFI isolation (`crates/cortex-sys`), 4-tier path protection, shell lexer, and sandbox hardening. |
-| [Versioning & Release Architecture](./versioning-and-release-architecture.md) | Two-axis product/schema versioning, compile-time build provenance, local CI tasks, and release pipeline. |
+| [Epistemic Acceptance Gates](./internals/epistemic-acceptance-gates.md) | Trust tiers (`PROVISIONAL` → `HUMAN_VERIFIED` → `CONSTITUTIONAL`), human PIN/SSHSIG verification, passive capture filtering, and evaluation suites. |
+| [Architecture & Internal Mechanics](./internals/architecture-and-internals.md) | Under-the-hood SQLite schemas, lock-free RCU memory snapshots, local embeddings, hybrid retrieval, and encrypted relay internals. |
+| [Security Hardening & Trust Boundaries](./internals/security-hardening-and-trust-boundaries.md) | Threat model, `#![forbid(unsafe_code)]` FFI isolation (`crates/cortex-sys`), 4-tier path protection, shell lexer, and sandbox hardening. |
+| [Versioning & Release Architecture](./internals/versioning-and-release-architecture.md) | Two-axis product/schema versioning, compile-time build provenance, local CI tasks, and release pipeline. |
 
 ---
 
@@ -51,16 +53,18 @@ To prevent documentation drift, each cross-cutting topic has **one canonical own
 
 | Topic | Single Canonical Owner |
 | :--- | :--- |
-| **Mental Model, Core Concepts, File Layout & Glossary** | [How CORTEX-OS Works](./how-cortex-os-works.md) |
+| **Mental Model, Core Concepts, File Layout & Glossary** | [How CORTEX-OS Works](./how-it-works.md) |
+| **Installation, Quick Start, Comparisons & Onboarding** | [Getting Started](./getting-started.md) |
 | **Daily Task Recipes & Copy-Paste Workflows** | [Everyday Workflows](./everyday-workflows.md) |
-| **Product Version, Schema Version & Release Tasks** | [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth) |
-| **Installation, Quick Start, Comparisons & Onboarding** | [Product Introduction & Getting Started](./product-overview-and-getting-started.md) |
-| **CLI Subcommands (all 46), Flags, Exit Codes, Env Vars & MCP** | [Features & Full CLI Reference](./features-and-cli-guide.md) |
-| **Storage Schemas (v6), RCU, Daemon, Neural Runtime & U-Gate v2 Internals** | [Architecture & Internal Mechanics](./architecture-and-internals.md) |
-| **Harness Layouts, CI/Sandboxes, `DOC-01..DOC-14` Matrix & Troubleshooting** | [Integrations, CI Governance & Isolation](./integrations-and-isolation.md) |
-| **Threat Model, 4-Tier Path SSOT & Bypass Hardening** | [Security Hardening & Trust Boundaries](./security-hardening-and-trust-boundaries.md) |
-| **`policy.lock.json` v1.3, `parent_controls_floor` & Team Schemas** | [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) |
-| **Epistemic Trust Tiers, U-Gate v2 Policy & Quantitative Eval Gates** | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) |
+| **User-Facing CI, Tool Setup, Team Rollout & Troubleshooting** | [CI Governance & Team Setup](./ci-and-teams.md) |
+| **Product Version, Schema Version & Release Tasks** | [Versioning & Release Architecture](./internals/versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth) |
+| **CLI Subcommands (all 46), Flags, Exit Codes, Env Vars & MCP** | [Features & Full CLI Reference](./internals/features-and-cli-guide.md) |
+| **Storage Schemas (v6), RCU, Daemon, Neural Runtime & Passive Filtering Internals** | [Architecture & Internal Mechanics](./internals/architecture-and-internals.md) |
+| **Detailed Harness Layouts, CI/Sandboxes & Diagnostic Matrix** | [Integrations, CI Governance & Isolation](./internals/integrations-and-isolation.md) |
+| **Threat Model, 4-Tier Path SSOT & Bypass Hardening** | [Security Hardening & Trust Boundaries](./internals/security-hardening-and-trust-boundaries.md) |
+| **Policy Lockfile Internals, Org Floors & Team Schemas** | [Team & Multi-Discipline Governance](./internals/team-and-multi-discipline-governance.md) |
+| **Epistemic Trust Tiers, Passive Policy & Quantitative Eval Gates** | [Epistemic Acceptance Gates](./internals/epistemic-acceptance-gates.md) |
+| **Single `.cortex/` Root Directory Consolidation Plan (v4)** | [v4 Single `.cortex/` Directory Roadmap](./internals/v4-single-cortex-directory-roadmap.md) |
 | **Contributor DCO, Modularity Ratchet & PR Gates** | [Contributing Guide](../CONTRIBUTING.md) |
 | **Complete Sealed ADR Registry (`ADR-0001..ADR-20261227-E037AA`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
 

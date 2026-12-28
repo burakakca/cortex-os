@@ -1,4 +1,4 @@
-//! Blind Dual-Agent in-process `ast-grep-core` rule synthesis gate (`EXO-V33-03`, `§6.1`, `AC-04.1`, `AC-05.1`).
+//! Blind Dual-Agent in-process `ast-grep-core` rule synthesis gate.
 //!
 //! Enforces strict separation between the rule producer/generator agent and the blind adversarial
 //! test agent:

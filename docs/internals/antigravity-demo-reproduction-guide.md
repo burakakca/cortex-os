@@ -1,10 +1,10 @@
 # CORTEX-OS x Google Antigravity (`agy` CLI / IDE / 2.0) — Hands-On Demo & Reproduction Guide
 
 > [!NOTE]
-> **Who this is for:** Developers who want a hands-on 30–45 minute workshop exercising every CORTEX-OS layer (hooks, 6 MCP tools, temporary grants, `ci-check`, `orchestrate`, `upgrade`, and `doctor`) in an isolated directory. Want the 5-minute overview first? Read [How CORTEX-OS Works](./how-cortex-os-works.md).
+> **Who this is for:** Developers who want a hands-on 30–45 minute workshop exercising every CORTEX-OS layer (hooks, 6 MCP tools, temporary grants, `ci-check`, `orchestrate`, `upgrade`, and `doctor`) in an isolated directory. Want the 5-minute overview first? Read [How CORTEX-OS Works](../how-it-works.md).
 
 - **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
-- **Navigation:** [Home (`README.md`)](../README.md) · [How It Works](./how-cortex-os-works.md) · [Everyday Workflows](./everyday-workflows.md) · [Getting Started](./product-overview-and-getting-started.md) · [Docs Index](./README.md) · [CLI Reference](./features-and-cli-guide.md)
+- **Navigation:** [Home (`README.md`)](../../README.md) · [How It Works](../how-it-works.md) · [Everyday Workflows](../everyday-workflows.md) · [Getting Started](../getting-started.md) · [Docs Index](../README.md) · [CLI Reference](./features-and-cli-guide.md)
 
 This guide is a step-by-step engineering lab where you build a realistic multi-tenant TypeScript microservice (**`checkout-api`**) inside an empty directory and exercise every layer of **CORTEX-OS** end-to-end.
 
@@ -84,7 +84,7 @@ Use two terminal tabs:
 
 ### 0.1 Install the Canonical Release Binary & Set `CORTEX_REPO`
 
-Install a single canonical `cortex` binary on `PATH` following [Product Overview & Getting Started](./product-overview-and-getting-started.md) (if `cortex doctor` warns about duplicate binaries on `PATH`, see [Troubleshooting & Recovery](./integrations-and-isolation.md#61-troubleshooting--recovery)). Then export the checkout path used in Section 1.2 and Experiment 8:
+Install a single canonical `cortex` binary on `PATH` following [Getting Started](../getting-started.md) (if `cortex doctor` warns about duplicate binaries on `PATH`, see [Troubleshooting & Recovery](./integrations-and-isolation.md#61-troubleshooting--recovery)). Then export the checkout path used in Section 1.2 and Experiment 8:
 
 ```bash
 export CORTEX_REPO="/path/to/cortex-os"
@@ -823,7 +823,7 @@ rm -rf ~/cortex-antigravity-demo "$HOME/.cortex-demo-runtime" "$HOME/.cortex-dem
 
 ## Related Guides
 
-- [Home (`README.md`)](../README.md)
+- [Home (`README.md`)](../../README.md)
 - [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md)
 - [Security Hardening & Trust Boundaries](./security-hardening-and-trust-boundaries.md)
 - [Architecture & Internals](./architecture-and-internals.md)

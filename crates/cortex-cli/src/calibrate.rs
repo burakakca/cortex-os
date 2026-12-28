@@ -1,5 +1,5 @@
 //! `cortex calibrate`: 12 scenario-based engineering dilemmas sourced from the single canonical
-//! `cortex_core::exocortex::CALIBRATION_DILEMMAS` table (`AC-03.1`), supporting:
+//! `cortex_core::exocortex::CALIBRATION_DILEMMAS` table, supporting:
 //! - `--personal`: developer-local `$CORTEX_HOME/profile.yaml` (`0600` file / `0700` dir,
 //!   `O_NOFOLLOW`, strict `PersonalProfile` schema without `guardian_watch`/`axioms`/`project_id`),
 //! - Team guard on default / `--project` mode refusing to clobber `_genesis/constitution.yaml`

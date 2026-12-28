@@ -1,4 +1,4 @@
-//! Layer 6: Reproducible Downstream Agent A/B Evaluation Runner (`Wave 4`).
+//! Layer 6: Reproducible Downstream Agent A/B Evaluation Runner.
 //!
 //! Executes a paired A/B engineering task battery comparing **Arm A (`CORTEX ON`)** — running real
 //! hybrid recall + XML distillation + SCIP symbol grounding + `PreToolUse` enforcement + grounded

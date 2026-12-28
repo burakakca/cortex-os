@@ -1,5 +1,5 @@
 //! `O_NOFOLLOW`-guarded `PreadTableEmbedder` wiring `multilingual-e5-small` `word_embeddings.bin`
-//! + `tokenizer.model` into [`CortexEngine::open`] with automatic [`DeterministicEmbedder`] fallback (`D3`, `H14`).
+//! + `tokenizer.model` into [`crate::CortexEngine::open`] with automatic [`DeterministicEmbedder`] fallback.
 
 #![forbid(unsafe_code)]
 

@@ -358,7 +358,7 @@ impl GovernanceVerdict {
     }
 }
 
-/// Full cryptographic audit result returned by [`verify_adr_signatures_against_policy`].
+/// Full cryptographic audit result returned by [`crate::maintainers::verify_adr_signatures_against_policy`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdrSignatureAuditResult {
     pub verdict: GovernanceVerdict,

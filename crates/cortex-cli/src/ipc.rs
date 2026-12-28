@@ -1,5 +1,5 @@
 //! Hardened `0600` UDS socket activation, kernel peer UID verification, `HELLO` JSON handshake
-//! framing, cryptographic workspace namespace derivation, and client RPC transport (§5.2 & §5.3, `AC-01.4`).
+//! framing, cryptographic workspace namespace derivation, and client RPC transport.
 
 #![forbid(unsafe_code)]
 
@@ -69,9 +69,9 @@ fn hash_file_blake3(path: &Path) -> io::Result<String> {
 }
 
 /// Compute a fresh read-only `blake3` hex digest of the current executable path on disk
-/// (`std::env::current_exe()`), WITHOUT mutating the process-lifetime [`BINARY_BUILD_HASH`] cache.
+/// (`std::env::current_exe()`), WITHOUT mutating the process-lifetime `BINARY_BUILD_HASH` cache.
 ///
-/// SECURITY INVARIANT (`DF-314-44`): Strictly diagnostic (distinguishes a rebuilt binary on disk
+/// SECURITY INVARIANT: Strictly diagnostic (distinguishes a rebuilt binary on disk
 /// under a stale long-lived `mcp-stdio` process from a stale `cortex serve` daemon) and MUST NEVER
 /// be sent in `HELLO.build_hash`.
 pub fn compute_current_exe_build_hash() -> Result<String, String> {

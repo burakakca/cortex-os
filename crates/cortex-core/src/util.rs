@@ -1,5 +1,5 @@
 //! Shared pure micro-utilities deduplicated across `cortex-core`, `cortex-admin`, and
-//! `cortex-cli` (`DC-5`).
+//! `cortex-cli`.
 
 #![forbid(unsafe_code)]
 
@@ -84,7 +84,7 @@ pub(crate) fn lower_token_into(tok: &str, buf: &mut String) {
     }
 }
 
-/// Convenience allocating wrapper around [`lower_token_into`].
+/// Convenience allocating wrapper around `lower_token_into`.
 #[inline]
 pub fn lower_token(tok: &str) -> String {
     let mut out = String::with_capacity(tok.len());

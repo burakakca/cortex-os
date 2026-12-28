@@ -1,4 +1,4 @@
-//! Phase P2: Authenticated E2EE envelope (`BLAKE3` XOF + Encrypt-then-MAC), local `0600` DEK
+//! Authenticated E2EE envelope (`BLAKE3` XOF + Encrypt-then-MAC), local `0600` DEK
 //! keyring with cryptographic shredding, signed logical event export/verification, split-brain
 //! conflict quarantine (never silent LWW), and local re-embedding sync apply.
 
