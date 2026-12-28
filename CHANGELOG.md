@@ -4,7 +4,7 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ## Two-Axis Single Source of Truth (`Two-Axis SSOT`) Policy
 
-1. **Axis 1 — Product and Binary Version (`SemVer` — `v3.23.0`):**
+1. **Axis 1 — Product and Binary Version (`SemVer` — `v3.24.0`):**
    - Defined solely in `[workspace.package].version` in root `Cargo.toml` and propagated at compile time via `env!("CARGO_PKG_VERSION")` and `crates/cortex-cli/build.rs` (`CORTEX_BUILD_VERSION`, `CORTEX_GIT_SHA`, `CORTEX_GIT_DESCRIBE`) to all CLI, MCP (`serverInfo.version`), native agent plugins (`plugin.json`, `gemini-extension.json`), `SARIF 2.1.0` (`driver.version`), and `doctor` / `status` surfaces. Internal workspace crates (`cortex-sys`, `cortex-core`, `cortex-admin`) are `publish = false` (`ADR-0011`).
    - Advances via Conventional Commits: `feat` -> **MINOR** (`3.x.0`), `fix` / `perf` / `security` -> **PATCH** (`3.x.y`), `BREAKING CHANGE` or `!:` -> **MAJOR** (`x.0.0`).
 2. **Axis 2 — Decoupled Storage and Wire Schema Contract (`CORTEX_SCHEMA_VERSION = "3.6.0"`, Migration v6 / `user_version = 6`):**
@@ -12,6 +12,42 @@ All notable changes in this project are documented in accordance with [Keep a Ch
    - Upgrading older (`user_version < 6`) databases to `3.6.0` (`ADR-20261222-BD73E9`) runs automatically with a verified `0600` `O_NOFOLLOW` SQLite Online Backup (`$CORTEX_HOME/backups/cortex-pre-v6-<utc-ts>.sqlite`), `PRAGMA integrity_check`, atomic rollback on failure, and `restore_pre_v6_backup` recovery.
 
 ---
+
+## [3.24.0] - 2026-12-28
+
+### Added
+- feat(frontdoor): add composite GitHub Action, TypeScript payments showcase, and OSS proof README (`8e6d6f1`)
+- feat(harnesses): add typed PreToolUse DenialKind guidance and secret key-extension glob hardening (`d87f79d`)
+- feat(cli): add two-tier root --help with --all full view (`843f21a`)
+- feat(ugate): decouple passive shadow buffer from HITL inbox (ADR-20261227-E037AA) (`3062f5a`)
+- feat(retrieval): add bounded multi-clause decomposition with per-clause OOD and SCIP chatter isolation (`7467778`)
+- feat(retrieval,scip): harden stale/unindexed SCIP precision, .git/HEAD cache, and CacheKey coherence (`434ab25`)
+- feat(retrieval): calibrate stratified short-node hubness and acyclic FTS/vector corroboration (`94e7206`)
+- feat(ui,tui): render rule enforces links and H12-scoped ADR enforcement badges (`6d8a0a8`)
+- feat(core,cli): add zero-write vanilla ADR onboarding, --dir confinement, and cortex adr import (ADR-20261227-84F0B9) (`5156284`)
+- feat(core,cli): add direct-snapshot rejected-option Steelman recall and draft depends_on parity (ADR-20261227-EB62D3) (`d93c67c`)
+- feat(ci): add hardened SARIF and JSON governing-ADR attribution (ADR-20261227-23206D) (`5fc911d`)
+- feat(adr): add bidirectional rule enforces schema and H11/H12-safe enforcement badges (`8bbf698`)
+- feat(adr,core,cli): add adr new, safe outbound depends_on, 8 KiB draft cap, and spec to-adr hardening (ADR-20261226-BA394F) (`cf9c0b5`)
+- feat(retrieval): upgrade snapshot codec to CXSNAP38 with Decision-first passage indexing (`9069e78`)
+
+### Fixed
+- fix(vanilla-adr): expand auto-discovery, zero-FP template filter, and status/date parsing (ADR-20261228-286FA6) (`1871f45`)
+- fix(ugate): strip host settings envelopes, CLI telemetry, and authorized UID citations (`c073f93`)
+
+### Changed
+- refactor(harnesses): implement proportionate PreToolUse shell guardrail boundary (ADR-20261228-A1E4E5) (`17ad47a`)
+- refactor(adr,ci,mcp): extract shared stamped-ADR verifier and harden rule, overview, and MCP health boundaries (`b9ae5dc`)
+- refactor(harnesses,mcp): tighten core skills, full rule lifecycle, pointer-first Cursor .mdc, and MCP prompts (`832435b`)
+
+### Documentation
+- docs(adr): seal ADR-20261228-286FA6 (`9d21ce1`)
+- docs(adr): seal ADR-20261228-A1E4E5 (`7b605cb`)
+- docs(rustdoc): fix intra-doc links, clean module headers, and add doc-check gate (`15c31a0`)
+- docs: consolidate user guides, move internals, and add v4 .cortex roadmap (`f05837c`)
+- docs: polish front-door positioning and layer human-first guides (`a9ee930`)
+- docs(adr): seal ADR-20261227-84F0B9 (`2c52d82`)
+- docs(adr): seal ADR-20261227-EB62D3 (`83602b1`)
 
 ## [3.23.0] - 2026-12-26
 

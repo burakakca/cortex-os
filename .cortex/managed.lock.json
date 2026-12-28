@@ -1,103 +1,103 @@
 {
   "manifest_schema": 1,
-  "cortex_version": "3.23.0",
+  "cortex_version": "3.24.0",
   "bootstrap_profile": {
     "lean_profile": false,
     "oss_contributor": false
   },
   "entries": {
     ".agents/plugins/cortex-os/hooks.json": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "322048b5efe79011a98da1a03b90722218c5b2c521e0e72adab7308f51bbc9d0",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/mcp_config.json": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "97fb71268e1c5269ba17216b4cb01489c5d2b81f394596ad28bb8d571ea32fe0",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/plugin.json": {
-      "managed_version": "3.23.0",
-      "template_hash": "d3dd0a42a056f949f1bd95c47b3a719c29ae09085ace10edc42eaf586b0c8f0f",
+      "managed_version": "3.24.0",
+      "template_hash": "f1acc3d0f31a211977f08b20ea3ce8e6196f852179891bdb6d77db1ef78b4596",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/rules/AGENTS.md": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "e0717ef786beff07013de33460690fa560becb7174eaf24f770663381e9d2c5e",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "53b9c0ba680a5e88396706e0c473ef72918f571af6baf4410c4dc647f88202b0",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "c0d567c9d9666f739ba4788e81bc3fc9803253b4b88d25100e0490bc6dbe8ff0",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "9b35de79195f6d394c2d2a86f35f1af5ceeec29718f539a1739793b2910bfdb5",
       "mode": "FullTemplate"
     },
     ".container-use/environment.json": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "6cf8703fdc132e0e8fba4d148b48e2c31e822fab6b24d1dfafb07b8e0f8129de",
       "mode": "FullTemplate"
     },
     ".github/workflows/cortex-ci.yml": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "4365983230ebc29e7714b53185cfd7dd0db81a193564244cdb5657fc73478271",
       "mode": "FullTemplate"
     },
     ".opencode/plugins/cortex-os.ts": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "7e103f136c7a3510063f7163c11cf4026b496f37547965e02092e10d027daf55",
       "mode": "FullTemplate"
     },
     ".opencode/skills/cortex-adr-and-decisions/SKILL.md": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "53b9c0ba680a5e88396706e0c473ef72918f571af6baf4410c4dc647f88202b0",
       "mode": "FullTemplate"
     },
     ".opencode/skills/cortex-diagnostics/SKILL.md": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "c0d567c9d9666f739ba4788e81bc3fc9803253b4b88d25100e0490bc6dbe8ff0",
       "mode": "FullTemplate"
     },
     ".opencode/skills/cortex-workflow/SKILL.md": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "9b35de79195f6d394c2d2a86f35f1af5ceeec29718f539a1739793b2910bfdb5",
       "mode": "FullTemplate"
     },
     "AGENTS.md": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "eda3feafcc87ebe4f9e0441f57208d378f7bfc1268fbabbe95b7dbba071822f5",
       "mode": "FullTemplate"
     },
     "_genesis/constitution.yaml": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "6351c7c61946cd6bec8d4b5bf632b7239a4d809128fd41d4f1a963805fe33bf1",
       "mode": "KeyManagedConstitution"
     },
     "opencode.json": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "d6f5cbff92d68dab3731bbdb28ecde25bbef29283de97ddbb1bcdb02f6726fd5",
       "mode": "FullTemplate"
     },
     "profiles/.srt-settings.json": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "4c35faef74e09c304d65c855100bcc97101ed14b442296d6cb5d1c9082000973",
       "mode": "FullTemplate"
     },
     "profiles/scip-macos-seatbelt.sb": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "e05eea24858f12778cb74579b74ecda33a867d2b2c7df4ce95200a91a00542aa",
       "mode": "FullTemplate"
     },
     "scripts/cortex-scip-linux-sandbox.sh": {
-      "managed_version": "3.23.0",
+      "managed_version": "3.24.0",
       "template_hash": "41dd0728c4f8b71277d7fa5df1324f4b06557ed29cef6b6dd33f3bc77a47fa95",
       "mode": "FullTemplate"
     }

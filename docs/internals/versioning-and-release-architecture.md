@@ -3,7 +3,7 @@
 > [!NOTE]
 > **Who this is for:** Maintainers and contributors running local CI tasks (`mise`), checking anti-drift SSOT gates, or cutting binary and container releases. End users looking to install or use CORTEX-OS should start with [Getting Started](../getting-started.md).
 
-- **Product / Schema Version:** `v3.23.0` (`CORTEX_SCHEMA_VERSION = "3.6.0"`, `user_version = 6`, `policy.lock.json` `schema_version = "1.3"`)
+- **Product / Schema Version:** `v3.24.0` (`CORTEX_SCHEMA_VERSION = "3.6.0"`, `user_version = 6`, `policy.lock.json` `schema_version = "1.3"`)
 - **Navigation:** [Home (`README.md`)](../../README.md) · [Docs Index](../README.md) · [Changelog](../../CHANGELOG.md) · [Contributing](../../CONTRIBUTING.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [CLI Reference](./features-and-cli-guide.md)
 
 ---
