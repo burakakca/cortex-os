@@ -515,3 +515,129 @@ fn retired_duplicate_stubs_block_subagents_with_78_and_zero_writes() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn two_tier_root_help_cli_and_hook_policy_e2e() {
+    let base = temp_dir("two-tier-help");
+    let ws = base.join("ws");
+    let home = base.join("home");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&home).unwrap();
+
+    // 1. Default `cortex --help` shows 10 Core Commands + advanced/team footer.
+    let compact = Command::new(cortex_bin())
+        .arg("--help")
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run cortex --help");
+    assert!(compact.status.success());
+    let compact_out = String::from_utf8_lossy(&compact.stdout);
+    assert!(compact_out.contains("Core Commands:"));
+    assert!(compact_out.contains(
+        "26 advanced/team commands (relay, sync, orchestrate, policy, scip, ui, ...) — run cortex --help --all."
+    ));
+    assert!(compact_out.lines().any(|l| l.starts_with("  init ")));
+    assert!(compact_out.lines().any(|l| l.starts_with("  upgrade ")));
+    assert!(!compact_out.lines().any(|l| l.starts_with("  relay ")));
+
+    // 2. Full help variants show all 5 functional groups and advanced commands.
+    for args in [
+        &["--help", "--all"][..],
+        &["--all", "--help"][..],
+        &["-h", "--all"][..],
+        &["-Vh", "--all"][..],
+        &["help", "--all"][..],
+        &["--all", "help"][..],
+    ] {
+        let out = Command::new(cortex_bin())
+            .args(args)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap_or_else(|e| panic!("run cortex {args:?}: {e}"));
+        assert!(
+            out.status.success(),
+            "cortex {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Daily & Diagnostics:"), "args={args:?}");
+        assert!(stdout.contains("Daemon, Maintenance & Sync:"), "args={args:?}");
+        assert!(
+            stdout.lines().any(|l| l.starts_with("  relay ")),
+            "args={args:?} missing relay"
+        );
+    }
+
+    // 3. Standalone `--all` without `--help` and malformed help forms fail closed with EXIT 64.
+    for args in [
+        &["--all"][..],
+        &["--all", "doctor"][..],
+        &["--all", "--version"][..],
+        &["--all", "help", "--all"][..],
+        &["help", "--bogus"][..],
+    ] {
+        let out = Command::new(cortex_bin())
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("run cortex {args:?}: {e}"));
+        assert_eq!(
+            out.status.code(),
+            Some(64),
+            "cortex {args:?} must exit 64: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 3b. `--all` after `--` stays positional, rendering compact Core Commands help.
+    let dash_dash = Command::new(cortex_bin())
+        .args(["--help", "--", "--all"])
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run cortex --help -- --all");
+    assert!(dash_dash.status.success());
+    let dash_dash_out = String::from_utf8_lossy(&dash_dash.stdout);
+    assert!(dash_dash_out.contains("Core Commands:"));
+    assert!(!dash_dash_out.lines().any(|l| l.starts_with("  relay ")));
+
+    // 4. Subcommand `--all` stays unaffected (`cortex lint --all --help` renders lint help).
+    let lint_help = Command::new(cortex_bin())
+        .args(["lint", "--all", "--help"])
+        .output()
+        .expect("run cortex lint --all --help");
+    assert!(lint_help.status.success());
+    let lint_out = String::from_utf8_lossy(&lint_help.stdout);
+    assert!(lint_out.contains("Usage: cortex lint"));
+
+    // 5. Live `hook-agy pre-tool-use` allows `cortex --help --all` and denies `cortex --all approve`.
+    let probe = |cmd: &str| -> Value {
+        let payload = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "run_command", "args": { "CommandLine": cmd } }
+        });
+        let mut child = Command::new(cortex_bin())
+            .args(["hook-agy", "pre-tool-use"])
+            .env("HOME", &home)
+            .env("CORTEX_HOME", home.join(".cortex"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).expect("json decision")
+    };
+    assert_eq!(probe("cortex --help --all")["decision"], "allow");
+    assert_eq!(probe("cortex --all --help")["decision"], "allow");
+    assert_eq!(probe("cortex help --all")["decision"], "allow");
+    assert_eq!(probe("cortex --all approve")["decision"], "deny");
+    assert_eq!(probe("cortex --all scip index")["decision"], "deny");
+
+    let _ = fs::remove_dir_all(&base);
+}

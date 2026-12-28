@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 use clap::Parser;
-use cortex_cli::cli::help::{is_root_help_invocation, render_grouped_root_help};
+use cortex_cli::cli::help::{
+    is_help_all_subcommand, render_all_grouped_root_help, render_root_help, root_help_scope,
+};
 use cortex_cli::cli::Cli;
 use cortex_cli::commands::dispatch_command;
 use cortex_cli::exit_codes::{CanonicalExitCode, EXIT_OK};
@@ -18,10 +20,19 @@ fn main() -> ExitCode {
         Err(e) => {
             let kind = e.kind();
             if kind == clap::error::ErrorKind::DisplayHelp
-                && is_root_help_invocation(std::env::args_os())
+                && let Some(scope) = root_help_scope(std::env::args_os())
             {
                 let mode = OutputMode::detect_stdout();
-                print!("{}", render_grouped_root_help(&mode));
+                print!("{}", render_root_help(&mode, scope));
+                return ExitCode::from(EXIT_OK);
+            }
+            if matches!(
+                kind,
+                clap::error::ErrorKind::InvalidSubcommand | clap::error::ErrorKind::UnknownArgument
+            ) && is_help_all_subcommand(std::env::args_os())
+            {
+                let mode = OutputMode::detect_stdout();
+                print!("{}", render_all_grouped_root_help(&mode));
                 return ExitCode::from(EXIT_OK);
             }
             let _ = e.print();
@@ -33,6 +44,12 @@ fn main() -> ExitCode {
             };
         }
     };
+
+    if cli.all {
+        set_process_runtime_capability(RuntimeCapabilityTier::StatelessZeroDb);
+        eprintln!("error: `--all` is only valid with `--help` (run `cortex --help --all`)");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
 
     if cli.version {
         set_process_runtime_capability(RuntimeCapabilityTier::StatelessZeroDb);
