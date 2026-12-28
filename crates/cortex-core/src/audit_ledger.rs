@@ -1,5 +1,5 @@
 //! Tamper-evident `BLAKE3` hash-chained governance audit ledger (`audit_ledger` table inside
-//! `events.sqlite`), keeping `cortex.sqlite` (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`) untouched.
+//! `events.sqlite`), isolated from the cognitive graph database (`cortex.sqlite`).
 
 #![forbid(unsafe_code)]
 

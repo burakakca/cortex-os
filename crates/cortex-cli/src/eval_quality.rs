@@ -1,4 +1,4 @@
-//! Wave 2 / P2 6-Layer Evaluation Engine (Layers 1–4 + Layer 6 dispatcher):
+//! 6-Layer Evaluation Engine (Layers 1–4 + Layer 6 dispatcher):
 //! - **Layer 1 (`recall-e2e`)**: Real multi-KB ADR recall + XML envelope distillation fidelity,
 //!   tag-stripped readability, truncation-free clause survival, `active_paths` scoping, and OOD abstention.
 //! - **Layer 2 (`scip`)**: SCIP protobuf wire-kind accuracy (`12=EnumMember`, `16=File`), natural-prompt

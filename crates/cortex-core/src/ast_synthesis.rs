@@ -1,5 +1,5 @@
 //! In-Process `ast-grep-core` Scanner (`--no-ignore` semantics) & Blind Dual-Agent Rule Synthesis
-//! Verifier (`EXO-V33-03`, `AC-05.1`, Mimari Plan §6.1 & §6.3).
+//! Verifier.
 //!
 //! Guarantees:
 //! 1. **Zero Subprocess / `--no-ignore` Enforcement:** Evaluates `ast-grep-config` / `ast-grep-core`

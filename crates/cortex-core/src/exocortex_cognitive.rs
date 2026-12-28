@@ -1,5 +1,5 @@
-//! Evidence-grounded `cortex_steelman_challenge` (`AC-03.2`) and `SymbolKind`-aware
-//! `cortex_socratic_explain` (`AC-03.3`) cognitive assemblers split from `exocortex.rs` (`P1.3` / `DF-Q7`).
+//! Evidence-grounded `cortex_steelman_challenge` and `SymbolKind`-aware
+//! `cortex_socratic_explain` cognitive assemblers extracted from `exocortex.rs`.
 
 #![forbid(unsafe_code)]
 

@@ -1,13 +1,13 @@
-//! Sprint 5 (`EP-05` / `EP-06`) Multi-Team `>= 100` PR Pilot Benchmark Evaluator.
+//! Multi-Team `>= 100` PR Pilot Benchmark Evaluator.
 //!
 //! Evaluates a locked pilot corpus (`eval/sprint5_pr_benchmark.json`, `>= 100` labeled PRs across
-//! `>= 3` team namespaces) against the live CORTEX-OS `v3.3-FINAL` governance gates:
+//! `>= 3` team namespaces) against the live CORTEX-OS governance gates:
 //! 1. Protected governance / CI workflow tamper detection (`EXIT 78` `POLICY_TAMPER_DETECTED`),
 //! 2. Unapproved `+`-line `cortex-ignore` / `ast-grep-ignore` suppression detection (`EXIT 79`),
 //! 3. `Tier 1` 4-Rule AST rename reconciliation (`Jaccard >= 0.80`, Kuhn-Munkres 1-to-1,
 //!    short-wrapper floor `nodes >= 15 && tokens >= 25`, taint/sink preservation) & route-guard diff,
 //! 4. Optional `Tier 2` `scip_path_assertion` (`RISK-019-SCIP`, `<= 5` hops) reachability diff,
-//! 5. `14`-day `DISMISSED` survival window accounting (`Urun-Stratejisi` §2.2): findings marked
+//! 5. `14`-day `DISMISSED` survival window accounting: findings marked
 //!    `DISMISSED` by a developer that survive `>= 14` days without revert/incident count as `FP`,
 //!    whereas `DISMISSED` findings reverted/incident within `< 14` days count as `TP`.
 

@@ -1,5 +1,4 @@
-//! Two-Tier Stateless `cortex ci-check` Engine (`EP-05`, `AC-05.1`, `AC-05.2`, `MP-V33-02`,
-//! `MP-V33-07`, `MF-V33-9b`, `PATCH-V33-07`, `PATCH-V33-08`, `RISK-S05`, `RISK-S11`).
+//! Two-Tier Stateless `cortex ci-check` Engine.
 //!
 //! Guarantees:
 //! 1. **Zero Model / Zero SQLite Initialization (`StatelessZeroModel`):** Executes strictly against

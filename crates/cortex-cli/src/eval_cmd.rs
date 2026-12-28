@@ -1,6 +1,6 @@
-//! `cortex eval`: Quantitative Sprint 2 (`EP-02` + `EP-03` Phase 1 Gate) benchmark runner
-//! evaluating `eval/sprint2_ugate_corpus.json` (`n >= 220`, `FP <= 5.0%`, `FN <= 5.0%`) and
-//! `eval/sprint2_recall_corpus.json` (`n >= 210`, `MRR@5 >= 0.80`, `Deprecated-Leakage == 0.00`).
+//! `cortex eval`: Quantitative benchmark runner evaluating `eval/sprint2_ugate_corpus.json`
+//! (`n >= 220`, `FP <= 5.0%`, `FN <= 5.0%`) and `eval/sprint2_recall_corpus.json`
+//! (`n >= 210`, `MRR@5 >= 0.80`, `Deprecated-Leakage == 0.00`).
 
 #![forbid(unsafe_code)]
 

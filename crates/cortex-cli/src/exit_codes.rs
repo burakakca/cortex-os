@@ -1,5 +1,5 @@
 //! Canonical exit codes (`0`, `1`, `64..81`) shared across `cortex` CLI subcommands,
-//! CI workflows, and external isolation wrappers (DevOps §5.5 & Mimari §7.2).
+//! CI workflows, and external isolation wrappers.
 
 pub const EXIT_OK: u8 = 0;
 

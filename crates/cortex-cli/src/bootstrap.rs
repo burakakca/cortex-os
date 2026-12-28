@@ -1,4 +1,4 @@
-//! Thin backward-compatible `cortex bootstrap` facade delegating to [`crate::harnesses`] (`D12`, `D13`).
+//! Thin backward-compatible harness-generation facade delegating to [`crate::harnesses`].
 
 #![forbid(unsafe_code)]
 

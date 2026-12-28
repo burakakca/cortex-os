@@ -151,8 +151,12 @@ run = "python3 scripts/check-historical-hashes.py"
 description = "Deterministically extract and archive canonical managed template SHA-256 hashes (with profile tags) into crates/cortex-cli/assets/historical_template_hashes.json"
 run = 'python3 scripts/archive-template-hashes.py "$@"'
 
+[tasks.doc-check]
+description = "Verify zero Rustdoc warnings, broken links, or private intra-doc links across the workspace"
+run = 'RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked'
+
 [tasks.ci-fast]
-description = "Fast local pre-PR gate: docs-ssot-check, check-historical-hashes, check-modularity, zero-unsafe boundary, workspace + slim (--no-default-features) check, and clippy -D warnings"
+description = "Fast local pre-PR gate: docs-ssot-check, check-historical-hashes, check-modularity, zero-unsafe boundary, workspace + slim (--no-default-features) check, clippy -D warnings, and rustdoc -D warnings"
 depends = ["docs-ssot-check", "check-historical-hashes", "check-modularity"]
 run = '''
 set -euo pipefail
@@ -183,6 +187,7 @@ sh -n scripts/install.sh
 cargo check --workspace --all-targets --locked
 cargo check -p cortex-cli --no-default-features --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 echo "ci-fast: OK"
 '''
 
@@ -768,7 +773,7 @@ def atomic_write_text(path: pathlib.Path, content: str) -> None:
 
 def run_pre_release_gates() -> None:
     """Run all deterministic local CI gates prior to mutating release files."""
-    print("release-prep: Running pre-release gates (docs-ssot, check-historical-hashes, check-modularity, zero-unsafe, slim check, clippy, locked tests)...")
+    print("release-prep: Running pre-release gates (docs-ssot, check-historical-hashes, check-modularity, zero-unsafe, slim check, clippy, rustdoc, locked tests)...")
     subprocess.run([sys.executable, "scripts/docs-ssot-check.py"], cwd=root, check=True)
     subprocess.run([sys.executable, "scripts/check-historical-hashes.py"], cwd=root, check=True)
     manifest = tomllib.loads((root / "mise.toml").read_text(encoding="utf-8"))
@@ -820,6 +825,14 @@ def run_pre_release_gates() -> None:
     subprocess.run(
         ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"],
         cwd=root,
+        check=True,
+    )
+    doc_env = os.environ.copy()
+    doc_env["RUSTDOCFLAGS"] = "-D warnings"
+    subprocess.run(
+        ["cargo", "doc", "--workspace", "--no-deps", "--locked"],
+        cwd=root,
+        env=doc_env,
         check=True,
     )
     test_env = os.environ.copy()

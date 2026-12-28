@@ -1,7 +1,7 @@
 //! Crash-consistent `ArcSwap<ActiveSnapshot>` RCU index, `1024`-slot `DeltaOverlay`,
 //! `pending_compaction_ops` race-free compaction (`Deprecated-Leakage == 0.00`),
-//! `rowid_id`-indexed `PagedAtomicCounter`, bounded min-heap `topk`, `CXSNAP35` binary snapshots,
-//! and global `wal_seq` forward recovery across `nodes` and `edges` (`AC-01.3`).
+//! `rowid_id`-indexed `PagedAtomicCounter`, bounded min-heap `topk`, `CXSNAP38` binary snapshots,
+//! and global `wal_seq` forward recovery across `nodes` and `edges`.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 

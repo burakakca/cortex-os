@@ -9,11 +9,11 @@
 //!    external `$TMPDIR` when available, falling back to an atomic `0700` `.cortex-orch-tmp-<nonce>`
 //!    directory inside the workspace (`allowWrite: ["."]`), and removes it on exit.
 //! 2. **Host-Side `O_NOFOLLOW` RAII Cleanup:** After the sandbox process group is terminated and
-//!    reaped, [`ScopedSrtFallbackTmp::finish`] removes any leftover fallback directory using an
+//!    reaped, `ScopedSrtFallbackTmp::finish` removes any leftover fallback directory using an
 //!    iterative bounded non-symlink traversal and fails closed with `POLICY_TAMPER_DETECTED`
 //!    (`EXIT 78`) if a subagent replaces the fallback path with a symlink, non-directory, or
 //!    foreign-owned entry.
-//! 3. **Ephemeral CI Scratch Directory Tamper Baseline:** [`collect_ephemeral_scratch_digests_into`]
+//! 3. **Ephemeral CI Scratch Directory Tamper Baseline:** `collect_ephemeral_scratch_digests_into`
 //!    snapshots every file and directory inside `EPHEMERAL_CI_SCRATCH_DIRS` (`.cortex-ci-tmp`,
 //!    `.cortex-ci-out`, `.cortex-tier2-out`, ASCII case-insensitive) before and after each step so
 //!    untracked subagent writes cannot hide behind `git_snapshot` scratch exclusions.

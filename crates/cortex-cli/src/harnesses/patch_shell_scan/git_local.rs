@@ -1,4 +1,4 @@
-//! Bounded `GitLocalWrite` shell command lexer & evaluator (`ADR-0002`, `TM-15`).
+//! Bounded `GitLocalWrite` shell command lexer & evaluator (`ADR-0002`).
 //!
 //! Enforces strict fail-closed semantics for all `git` invocations inside agent shell commands:
 //! - Pure read-only `git` commands (`status`, `diff`, `log`, `show`, `rev-parse`, `branch --show-current`,
@@ -52,7 +52,7 @@ use std::path::Path;
 
 pub use super::git_local_inline::is_safe_git_switch_branch_name;
 
-/// Phase 1 unconditional denial produced by [`evaluate_git_local_write_command`].
+/// Pre-grant unconditional denial produced by `evaluate_git_local_write_command`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitLocalBlock {
     pub rule_id: &'static str,
@@ -60,7 +60,7 @@ pub struct GitLocalBlock {
     pub reason: String,
 }
 
-/// Evaluation outcome of all `git` invocations in a parsed shell command (`TM-15`, `ADR-0021`).
+/// Evaluation outcome of all `git` invocations in a parsed shell command (`ADR-0021`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GitLocalEvalOutcome {
     /// If `Some`, the shell command MUST be denied in Phase 1 with zero grant consumption.

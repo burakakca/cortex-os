@@ -1,39 +1,21 @@
-//! CORTEX-OS `v3.3-FINAL` Core Systems, Storage, Epistemic U-Gate, Exocortex, Stateless CI & Orchestrate Engine (`EP-01`..`EP-06`).
+//! Core storage, hybrid retrieval, epistemic governance, and stateless CI engine for CORTEX-OS.
 //!
-//! Modules:
-//! - [`schema`]: Frozen `cortex.sqlite` (§4.3) and `cortex_code.sqlite` (§4.4) DDL + domain models.
-//! - [`db`]: Bounded WAL `SqlitePool` enforcing `CONNECTION_INIT_PRAGMAS` on every checkout.
-//! - [`tensor`]: Fairseq `+1` `sp_to_xlmr_token_id`, `active_quant_profile_id`, `pread` (`FileExt::read_at`)
-//!   `F32`/`F16`/`Q8_0` word embedding tables, attention-masked mean pooling, L2 norm, and parity engine.
-//! - [`rcu`]: Lock-free `ArcSwap<ActiveSnapshot>`, `1024`-slot `DeltaOverlay`, `pending_compaction_ops`
-//!   race-free compaction, `rowid_id` `PagedAtomicCounter`, keyed `blake3` `snapshot.bin`, and `wal_seq` recovery.
-//! - [`retrieval`]: `sanitize_fts5_query`, single-query `FTS5 JOIN` BOLA/quarantine/`egress_mode` isolation,
-//!   bounded `2-hop` graph expansion, parameterless `RRF` (`k = 60`), `LRU-4096`, and XML nonce boundary.
-//! - [`ipc_auth`]: Hardened `resolve_cortex_git_token_path` (`8` Git topologies), `validate_scip_relative_path`,
-//!   fail-closed `resolve_client_egress_mode` (`"cloud_llm"`), and `HELLO` handshake verification.
-//! - [`ugate`]: Language-agnostic U-Gate v2 (`ADR-0008`: 5-stage structural prefilter,
-//!   compile-time pure-Rust E5 `DecisionHead`, canonical unit extractor, and 4-outcome `UGateV2Decision`).
-//! - [`md_sync`]: Dirty-buffer safe `.md` one-way sync (`0` writes to watched `.md`), PR frontmatter quarantine,
-//!   and `O_NOFOLLOW` + partial-staging (`git add -p`) guarded `adr stamp --staged`.
-//! - [`exocortex`]: `_genesis/constitution.yaml` (`< 50 KB`), `12`-dilemma calibration, `steelman_challenge`,
-//!   `teach_rule` (`origin_trace_id` lock + `PROMOTE_TEACH_RULE` HITL), `human_decide`, and `socratic_explain`.
-//! - [`scip_ingest`]: Pure-Rust `index.scip` protobuf reader/encoder & JSON ingester (`AC-04.2`, `MF-V32-04`).
-//! - [`scip_cache`]: `~/.cortex/scip-cache/<ws_hash>` `8–10 GiB` LRU evictor, lockfile digest tracker,
-//!   `NODE_OPTIONS` memory budget selector, and `10s` debounce + `singleflight` coordinator (`AC-04.2`).
-//! - [`critic`]: `.cortex-pack` loader, deterministic `<= 2` pack Tag Router, and `3-Hop` Chess Critic
-//!   post-filter (`MIN_CRITIC_CONFIDENCE = 0.75`, `AC-04.1`).
-//! - [`ast_synthesis`]: In-process `ast-grep-core` `--no-ignore` scanner & Blind Dual-Agent rule synthesis
-//!   gate (`EXO-V33-03`, `AC-05.1`).
-//! - [`ci_ast_diff`]: 4-Rule AST symbol rename reconciliation (`Jaccard >= 0.80`, Kuhn-Munkres 1-to-1,
-//!   short-wrapper floor, taint/sink class preservation, `[MOVED_SYMBOL_CANDIDATE]`) & route-guard diff (`AC-05.2`).
-//! - [`scip_assertion`]: `Tier 2` `scip_path_assertion` (`RISK-019-SCIP`) multi-hop (`<= 5`) reachability (`AC-05.2`).
-//! - [`sarif`]: OASIS SARIF `2.1.0` report builder with `codeFlows` for `Tier 1` & `Tier 2` (`AC-05.1`, `AC-05.2`).
-//! - [`orchestrate_core`]: Subagent `origin_trace_id` `PROVISIONAL` + `local_only` quarantine,
-//!   non-self-corroboration enforcement, pure-Rust FIPS 180-4 `SHA-256`, ignored-file baseline +
-//!   `GIT_INDEX_FILE` worktree snapshot tamper/suppression guards (`EXIT 78`/`80`), and `max_retries=2`
-//!   circuit breaker (`EXIT 81`, `AC-06.1`, `AC-06.2`).
-//! - [`pr_benchmark`]: Multi-team `>= 100` PR pilot benchmark evaluator (`14`-day `DISMISSED` survival
-//!   window, `FP < 5%`, `100%` tamper/suppression catch rate).
+//! All modules compile under `#![forbid(unsafe_code)]` (OS FFI lives exclusively in `cortex-sys`).
+//!
+//! ## Subsystems
+//! - **Storage & Memory Index:** [`schema`], [`schema_v5`], [`schema_v6`], [`db`], [`rcu`]
+//!   (lock-free `ArcSwap<ActiveSnapshot>` + `DeltaOverlay` + `CXSNAP38` snapshots), [`audit_ledger`].
+//! - **Retrieval & Embeddings:** [`retrieval`] (FTS5 + dense vector + 2-hop graph RRF + XML nonce
+//!   envelope), [`bpe_budget`], [`path_globs`], [`tensor`], [`pread_embedder`], [`sp_proto`].
+//! - **Epistemic Governance & ADRs:** [`ugate`] (language-agnostic U-Gate v2 + `DecisionHead`),
+//!   [`exocortex`], [`md_sync`], [`adr_health`], [`adr_lifecycle`], [`adr_registry`], [`adr_verify`],
+//!   [`adr_vanilla`], [`ears_spec`], [`maintainers`].
+//! - **Policy, Paths & Access Grants:** [`policy_ratchet`], [`path_policy_glob`],
+//!   [`governance_paths`], [`grants`], [`ipc_auth`], [`fs_safe`], [`sha256_verify`], [`xml_safe`].
+//! - **Stateless CI, AST, SCIP & Packs:** [`ast_synthesis`], [`ci_ast_diff`], [`suppression_scan`],
+//!   [`scip_ingest`], [`scip_cache`], [`scip_assertion`], [`scip_prune`], [`sarif`], [`critic`],
+//!   [`rule_packs`], [`yaml_lite`], [`yaml_rule_severity`].
+//! - **Isolation, Sync & Benchmarks:** [`orchestrate_core`], [`relay_sync`], [`pr_benchmark`].
 
 #![forbid(unsafe_code)]
 
@@ -557,8 +539,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Canonical product & binary SemVer SSOT derived directly from `[workspace.package] version`
-/// in root `Cargo.toml` (`Axis 1`), intentionally decoupled from [`CORTEX_SCHEMA_VERSION`]
-/// (`"3.3.0-FINAL"`, `Axis 2` storage & wire schema contract).
+/// in root `Cargo.toml`, intentionally decoupled from [`CORTEX_SCHEMA_VERSION`] (storage & wire
+/// schema contract).
 pub const CORTEX_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// High-level crash-consistent hybrid memory & Exocortex engine uniting `cortex.sqlite`,

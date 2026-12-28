@@ -1,4 +1,4 @@
-//! Legacy Sprint 2 U-Gate prefilter, `ADR-0015` routing parity, and `ADR-0008`
+//! Legacy U-Gate prefilter, `ADR-0015` routing parity, and `ADR-0008`
 //! language-agnostic stem/normalization probe evaluator split from `eval_cmd.rs`.
 
 #![forbid(unsafe_code)]

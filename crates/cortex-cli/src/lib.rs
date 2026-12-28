@@ -1,8 +1,18 @@
-//! `cortex-cli` library surface exposing zero-`unsafe` runtime initialization,
-//! canonical exit codes (`64..81`), `128-bit` CSPRNG XML envelope escaping,
-//! `0600` UDS IPC transport, `cortex serve` daemon handlers, `+0 MB` RAM `mcp-stdio`
-//! JSON-RPC 2.0 Exocortex bridge, Antigravity `hook-agy` lifecycle hooks, 12-dilemma
-//! `calibrate`, `bootstrap` (`DOC-08`), `adr stamp --staged`, and Sprint 2 `eval`.
+//! `cortex-cli` library surface for the single-binary CORTEX-OS CLI, daemon, hooks, and PR gate.
+//!
+//! Compiles under `#![forbid(unsafe_code)]` (all OS FFI lives in `cortex-sys`).
+//!
+//! ## Subsystems
+//! - **CLI, Dispatch & Runtime Policy:** [`cli`] (two-tier root `--help` / `--help --all`),
+//!   [`commands`], [`exit_codes`], [`fmt`], [`runtime_init`], [`tty_challenge`].
+//! - **Daemon, IPC & MCP Bridge:** [`serve`], [`ipc`] (`0600` UDS + peer ancestry), [`mcp_stdio`]
+//!   (`+0 MB` RAM JSON-RPC 2.0 bridge), [`mcp_prompts`], [`xml_envelope`].
+//! - **Harnesses, Grants & Governance:** [`harnesses`], [`hook_agy`], [`hook_claude`],
+//!   [`hook_cursor`], [`hook_gemini`], [`grants`], [`adr`], [`calibrate`], [`upgrade`], [`doctor`].
+//! - **CI Gate, Neural Runtime, SCIP & Sandboxes:** [`ci_check`], [`rule_synth_gate`],
+//!   [`neural_embed`], [`model_install`], [`toolchain`], [`scip_runner`], [`orchestrate`].
+//! - **Consoles, Relay & Evaluation:** [`tui`], [`ui`], [`relay`], [`quality_metrics`],
+//!   [`eval_cmd`], [`eval_quality`], [`eval_agent_ab`], [`eval_ugate_v2`].
 
 #![forbid(unsafe_code)]
 

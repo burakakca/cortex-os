@@ -1,6 +1,5 @@
 //! `cortex adr stamp --staged`: Partial-staging-protected (`git diff --name-only` vs
-//! `git diff --cached --name-only`), `O_NOFOLLOW | O_NONBLOCK` verified ADR frontmatter stamper
-//! (`AC-02.3`, Mimari §4.5).
+//! `git diff --cached --name-only`), `O_NOFOLLOW | O_NONBLOCK` verified ADR frontmatter stamper.
 
 #![forbid(unsafe_code)]
 

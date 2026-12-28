@@ -1,15 +1,14 @@
-//! `EP-06` Subagent Quarantine, Non-Self-Corroboration, Ignored-File `SHA-256` Baseline,
-//! `GIT_INDEX_FILE` Snapshot Guard & `1 + max_retries` Circuit-Breaker Engine
-//! (`AC-06.1`, `AC-06.2`, Mimari Plan §6.4, DevOps Plan §4.3, QA-Gate §5).
+//! Subagent Quarantine, Non-Self-Corroboration, Ignored-File `SHA-256` Baseline,
+//! `GIT_INDEX_FILE` Snapshot Guard & `1 + max_retries` Circuit-Breaker Engine.
 //!
 //! Guarantees:
-//! 1. **Quarantine & Non-Self-Corroboration (`AC-06.1`):** Any node carrying `origin_trace_id` is
+//! 1. **Quarantine & Non-Self-Corroboration:** Any node carrying `origin_trace_id` is
 //!    deterministically clamped to `epistemic_status = PROVISIONAL` and `sensitivity = local_only`
 //!    (excluded from live `ActiveSnapshot` / `DeltaOverlay` recall and `cloud_llm` egress). Any
 //!    attempt by a subagent session (`origin_trace_id.is_some()`) to reinforce an existing node's
 //!    counter or approve/promote a `PROVISIONAL` node to `HUMAN_VERIFIED` is rejected with
 //!    [`OrchestrateCoreError::SelfCorroborationForbidden`].
-//! 2. **Dirty-Workstation Ignored `.env*` Baseline (`QA-Gate §5`):** Captures pre-attempt
+//! 2. **Dirty-Workstation Ignored `.env*` Baseline:** Captures pre-attempt
 //!    `(path, sha256, blake3, len, is_symlink)` fingerprints of pre-existing untracked/gitignored
 //!    protected files (such as developer `.env.local`) so unchanged files produce `0` false
 //!    positives while newly created or mutated protected files trigger `EXIT 78`.

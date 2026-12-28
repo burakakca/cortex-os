@@ -1,4 +1,4 @@
-//! Blind Dual-Agent `ast-grep` Rule Synthesis Gate (`EXO-V33-03`, Mimari Plan §6.1).
+//! Blind Dual-Agent `ast-grep` Rule Synthesis Gate.
 //!
 //! Guarantees structural AST shape diversity (`>= 3` distinct CST shapes), pattern-blindness
 //! isolation between Producer and Blind Adversarial Tester agents, zero false positives on

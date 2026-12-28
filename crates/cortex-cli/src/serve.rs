@@ -1,5 +1,5 @@
 //! `cortex serve` UDS daemon types, monotonic UTC timestamps, WAL catch-up backend,
-//! bounded `SessionDedupCache` (`<= 512`), and lifecycle re-exports (§5.2 & §5.3, `AC-01.4`).
+//! bounded `SessionDedupCache` (`<= 512`), and lifecycle re-exports.
 
 #![forbid(unsafe_code)]
 
