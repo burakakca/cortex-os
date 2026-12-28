@@ -198,7 +198,7 @@ pub(super) fn ensure_owned_private_dir_0700(dir: &Path, label: &str) -> Result<(
     })?;
     if !meta.is_dir() || meta.uid() != euid || (meta.mode() & 0o1000) != 0 {
         return Err(format!(
-            "POLICY_TAMPER_DETECTED: unsafe {label} directory `{}` (is_dir={}, uid={}, mode={:o})",
+            "POLICY_TAMPER_DETECTED: {label} directory `{}` is unsafe (is_dir={}, uid={}, mode={:o})",
             dir.display(),
             meta.is_dir(),
             meta.uid(),
