@@ -50,7 +50,8 @@ pub use protected_targets::find_protected_shell_command_target;
 pub use shell_quotes::scan_command_subtokens;
 
 pub(crate) use secret_globs::{
-    is_safe_hidden_search_extension_glob, is_secret_targeted_glob_pattern,
+    is_safe_ambiguous_ws_glob, is_safe_hidden_search_extension_glob,
+    is_secret_targeted_glob_pattern,
 };
 pub(crate) use git_local::{
     evaluate_git_local_write_command, evaluate_git_local_write_command_with_cwd,

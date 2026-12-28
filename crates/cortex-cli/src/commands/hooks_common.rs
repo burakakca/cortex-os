@@ -534,7 +534,7 @@ pub(super) fn emit_self_test_result(
     ExitCode::from(EXIT_OK)
 }
 
-pub(super) fn extract_denied_rule_from_decision_value(v: &Value) -> Option<String> {
+pub(crate) fn extract_denied_rule_from_decision_value(v: &Value) -> Option<String> {
     let is_denied = v.get("decision").and_then(Value::as_str) == Some("deny")
         || v.get("permission").and_then(Value::as_str) == Some("deny")
         || v.pointer("/hookSpecificOutput/permissionDecision").and_then(Value::as_str)

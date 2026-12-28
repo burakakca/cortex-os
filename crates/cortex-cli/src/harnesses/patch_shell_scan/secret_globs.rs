@@ -4,9 +4,16 @@
 
 #![forbid(unsafe_code)]
 
-use crate::harnesses::path_policy::{PROTECTED_ANYWHERE_DIRS, PathContext};
-use cortex_core::grants::strip_path_prefix_ci;
+use crate::harnesses::path_policy::{
+    PROTECTED_ANYWHERE_DIRS, PathContext, has_percent_encoded_path_smuggling,
+    is_protected_ancestor_dir_ctx, is_protected_governance_path_ctx,
+    is_secret_or_external_path_ctx,
+};
+use cortex_core::grants::{
+    contains_confusable_path_homoglyph, contains_forbidden_terminal_chars, strip_path_prefix_ci,
+};
 use cortex_core::grants::tiers::{TIER1_EXACT_WS_PATHS, TIER1_FILENAMES};
+use cortex_core::path_policy_glob::RepoPathPolicy;
 use std::collections::HashMap;
 
 const MAX_BRACE_COMBOS: usize = 32;
@@ -286,6 +293,131 @@ fn is_specific_glob_segment(seg: &str) -> bool {
     stem.chars().filter(|c| !matches!(c, '*' | '?')).count() >= 2
 }
 
+fn matches_secret_key_ext_tail(ext: &str) -> bool {
+    !ext.is_empty()
+        && ext.bytes().any(|b| b.is_ascii_alphanumeric())
+        && ["pem", "key", "p12", "pfx"]
+            .iter()
+            .any(|k| posix_glob_match_segment(ext, k))
+}
+
+fn matches_tight_secret_key_ext_tail(ext: &str) -> bool {
+    !ext.contains('*')
+        && ext.bytes().filter(|b| b.is_ascii_alphanumeric()).count() >= 2
+        && matches_secret_key_ext_tail(ext)
+        && !["pub", "pkg", "kid", "pad", "pin", "pod", "pop", "put", "kit"]
+            .iter()
+            .any(|benign| posix_glob_match_segment(ext, benign))
+}
+
+fn glob_extension_targets_secret_key(seg: &str) -> bool {
+    let chars: Vec<char> = seg.to_ascii_lowercase().chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '.' => {
+                let tail: String = chars[i + 1..].iter().collect();
+                if matches_secret_key_ext_tail(&tail) {
+                    return true;
+                }
+                i += 1;
+            }
+            '[' => {
+                if let Some((ok, next_i)) = match_char_class(&chars, i, '.') {
+                    if ok {
+                        let tail: String = chars[next_i..].iter().collect();
+                        let class_slice = &chars[i + 1..next_i.saturating_sub(1)];
+                        let explicit_dot_class =
+                            !matches!(class_slice.first(), Some('!' | '^'))
+                                && class_slice.contains(&'.');
+                        if (explicit_dot_class && matches_secret_key_ext_tail(&tail))
+                            || matches_tight_secret_key_ext_tail(&tail)
+                        {
+                            return true;
+                        }
+                    }
+                    i = next_i;
+                } else {
+                    i += 1;
+                }
+            }
+            '?' | '*' => {
+                let tail: String = chars[i + 1..].iter().collect();
+                if matches_tight_secret_key_ext_tail(&tail) {
+                    return true;
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+fn segment_can_match_leading_dot(seg: &str) -> bool {
+    let chars: Vec<char> = seg.chars().collect();
+    match chars.first() {
+        Some('.' | '?') => true,
+        Some('[') => match_char_class(&chars, 0, '.').is_some_and(|(ok, _)| ok),
+        _ => false,
+    }
+}
+
+/// Return `true` iff `raw_target` is a non-hidden, workspace-relative glob whose literal prefix
+/// does not traverse a symlink or protected path and whose denial stems strictly from repo-custom
+/// policy globs rather than built-in invariants, managed templates, or secret patterns.
+pub(crate) fn is_safe_ambiguous_ws_glob(raw_target: &str, ctx: &PathContext<'_>) -> bool {
+    let trimmed = raw_target.trim();
+    if ctx.managed_lock_tampered
+        || trimmed.is_empty()
+        || !trimmed.contains(['*', '?', '['])
+        || trimmed.contains(['\\', '{', '}', '$', ':', '%'])
+        || trimmed.starts_with(['/', '~', '.'])
+        || has_percent_encoded_path_smuggling(trimmed)
+        || contains_forbidden_terminal_chars(trimmed)
+        || contains_confusable_path_homoglyph(trimmed)
+        || is_secret_targeted_glob_pattern(trimmed)
+    {
+        return false;
+    }
+    let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty()
+        || segs
+            .iter()
+            .any(|s| *s == ".." || segment_can_match_leading_dot(s))
+    {
+        return false;
+    }
+    let lit_prefix: Vec<&str> = segs
+        .iter()
+        .copied()
+        .take_while(|s| !s.contains(['*', '?', '[']))
+        .collect();
+    if lit_prefix.is_empty() {
+        return false;
+    }
+    let mut cur = ctx.ws_root.to_path_buf();
+    for seg in &lit_prefix {
+        cur.push(seg);
+        if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return false;
+        }
+    }
+    let prefix_path = lit_prefix.join("/");
+    let mut builtin_only_ctx = ctx.clone();
+    builtin_only_ctx.policy = RepoPathPolicy::empty();
+    !glob_matches_protected_target_with_policy(trimmed, false, &builtin_only_ctx)
+        && !is_protected_governance_path_ctx(trimmed, &builtin_only_ctx)
+        && !is_secret_or_external_path_ctx(trimmed, &builtin_only_ctx)
+        && !is_protected_governance_path_ctx(&prefix_path, &builtin_only_ctx)
+        && !is_protected_ancestor_dir_ctx(&prefix_path, &builtin_only_ctx)
+        && !is_secret_or_external_path_ctx(&prefix_path, &builtin_only_ctx)
+        && !is_protected_governance_path_ctx(&prefix_path, ctx)
+        && !is_secret_or_external_path_ctx(&prefix_path, ctx)
+}
+
 fn has_glob_meta(seg: &str) -> bool {
     seg.contains(['*', '?', '['])
 }
@@ -390,7 +522,7 @@ fn fold_ws_glob_segments(rel: &str) -> Option<Vec<&str>> {
     Some(stack)
 }
 
-pub(super) fn glob_matches_protected_target_with_policy(
+pub(crate) fn glob_matches_protected_target_with_policy(
     tok: &str,
     ro: bool,
     ctx: &PathContext<'_>,
@@ -428,9 +560,10 @@ pub(super) fn glob_matches_protected_target_with_policy(
                     && posix_glob_match_segment(w[1], "workflows")))
         });
         let leaf_hit = parts.last().is_some_and(|&last| {
-            is_specific_glob_segment(last)
-                && (SECRET_LEAVES.iter().any(|t| posix_glob_match_segment(last, t))
-                    || (!ro && GOV_LEAVES.iter().any(|t| posix_glob_match_segment(last, t))))
+            glob_extension_targets_secret_key(last)
+                || (is_specific_glob_segment(last)
+                    && (SECRET_LEAVES.iter().any(|t| posix_glob_match_segment(last, t))
+                        || (!ro && GOV_LEAVES.iter().any(|t| posix_glob_match_segment(last, t)))))
         });
         any_dir || pair_hit || leaf_hit
     };
@@ -518,6 +651,14 @@ fn segment_explicitly_targets_secret(seg: &str) -> bool {
         low.clone()
     };
     if normalized_dot.starts_with('.') {
+        if normalized_dot
+            .strip_prefix(".env")
+            .is_some_and(|rest| {
+                rest.is_empty() || rest.starts_with(['.', '*', '?', '[', '-', '_'])
+            })
+        {
+            return true;
+        }
         const DOT_SECRET_PROBES: &[&str] = &[
             ".env",
             ".env.local",
@@ -538,6 +679,9 @@ fn segment_explicitly_targets_secret(seg: &str) -> bool {
     }
     if matches!(low.as_str(), "*" | "**" | "*.*" | "?") || low.ends_with(".pub") {
         return false;
+    }
+    if glob_extension_targets_secret_key(&low) {
+        return true;
     }
     const KEY_PROBES: &[&str] = &["server.pem", "priv.key", "cert.p12", "cert.pfx"];
     if KEY_PROBES
@@ -611,7 +755,9 @@ pub(crate) fn is_secret_targeted_glob_pattern(pattern: &str) -> bool {
                     || (s.starts_with('.') && posix_glob_match_segment(s, d))
             })
         }) || segs.windows(2).any(|w| {
-            w[0].eq_ignore_ascii_case(".git") && w[1].eq_ignore_ascii_case("cortex")
+            w[0].eq_ignore_ascii_case(".git")
+                && (w[1].eq_ignore_ascii_case("cortex")
+                    || (is_specific_glob_segment(w[1]) && posix_glob_match_segment(w[1], "cortex")))
         }) {
             return true;
         }

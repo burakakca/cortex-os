@@ -559,7 +559,7 @@ pub fn evaluate_cursor_before_shell_json(
     let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
     let roots = extract_cursor_workspace_roots(payload);
     let Some(ws) = effective_cursor_workspace(stdin_cwd, &roots).or(fallback_workspace) else {
-        let msg = "POLICY_TAMPER_DETECTED: missing workspace `cwd`/`workspace_roots` in Cursor beforeShellExecution payload";
+        let msg = "POLICY_TAMPER_DETECTED: [rule=guard.workspace.missing-cwd] missing workspace `cwd`/`workspace_roots` in Cursor beforeShellExecution payload";
         return json!({ "permission": "deny", "user_message": msg, "agent_message": msg });
     };
     let normalized = normalize_cursor_before_shell_payload(payload, ws);
@@ -578,7 +578,7 @@ pub fn evaluate_cursor_pre_tool_use_json(
     let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
     let roots = extract_cursor_workspace_roots(payload);
     let Some(ws) = effective_cursor_workspace(stdin_cwd, &roots).or(fallback_workspace) else {
-        let msg = "POLICY_TAMPER_DETECTED: missing workspace `cwd`/`workspace_roots` in Cursor preToolUse/beforeMCPExecution payload";
+        let msg = "POLICY_TAMPER_DETECTED: [rule=guard.workspace.missing-cwd] missing workspace `cwd`/`workspace_roots` in Cursor preToolUse/beforeMCPExecution payload";
         return json!({ "permission": "deny", "user_message": msg, "agent_message": msg });
     };
     let normalized = match normalize_cursor_pre_tool_use_payload(payload, ws) {

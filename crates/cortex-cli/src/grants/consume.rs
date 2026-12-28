@@ -152,7 +152,7 @@ pub(super) fn find_matching_grant_for_req<'a>(
     find_matching_grant_for_req_with_scope(grants, req, now_unix, session_id, false)
 }
 
-pub(super) fn find_matching_grant_for_req_with_scope<'a>(
+pub(crate) fn find_matching_grant_for_req_with_scope<'a>(
     grants: &'a [ActiveGrant],
     req: &BatchGrantRequirement,
     now_unix: u64,

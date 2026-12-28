@@ -6,6 +6,7 @@ mod adr0017_delegation;
 mod adr0020_tiers_and_ro_shell;
 mod adr0022_cli_governance;
 mod bootstrap_and_parity;
+mod denials_and_ro_constructs;
 mod path_and_suppression;
 mod shell_guard;
 mod stateless_and_stop;

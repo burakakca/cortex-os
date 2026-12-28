@@ -230,6 +230,62 @@ fn scan_archive_or_rsync_sweep(
 /// while sparing targeted subdirectory searches (`rg foo src/`, `grep -rn bar crates/`) and
 /// safe single-negated `find` exclusions (`find . -not -path '*/.git*'`, `find . ! -name '.env*'`)
 /// (`H2`, `ADR-0014` §4).
+fn pipe_group_has_non_ro_stage(
+    parsed: &ParsedShell,
+    metas: &[CmdMeta],
+    source_cmd_idx: usize,
+    target_pg: usize,
+) -> bool {
+    if parsed.group_edges.iter().any(|e| {
+        e.piped_from_pipe_group == Some(target_pg)
+            || (e.start_cmd_idx <= source_cmd_idx
+                && source_cmd_idx <= e.end_cmd_idx
+                && e.piped_to_pipe_group.is_some())
+    }) {
+        return true;
+    }
+    parsed.words.iter().any(|w| {
+        if w.pipe_group != target_pg {
+            return false;
+        }
+        if w.had_cmd_subst || !w.nested_cmds.is_empty() {
+            return true;
+        }
+        let Some(m) = metas.get(w.cmd_idx) else {
+            return true;
+        };
+        if m.has_file_redir
+            || m.has_custom_fd_dup
+            || m.has_heredoc
+            || m.is_link_op
+            || m.in_proc_subst
+            || m.has_proc_subst_arg
+            || m.pipe_has_shell_interp
+            || m.pipe_has_inline_interp
+            || m.unsafe_ro_indirect_flag.is_some()
+        {
+            return true;
+        }
+        if !w.is_cmd_pos {
+            return false;
+        }
+        let cmd = cmd_base_lower(&w.assembled);
+        if w.cmd_idx == source_cmd_idx {
+            !matches!(
+                cmd.as_str(),
+                "find" | "fd" | "fdfind" | "rg" | "grep" | "egrep" | "fgrep" | "ag" | "ack"
+            )
+        } else if m.has_xargs {
+            !matches!(
+                cmd.as_str(),
+                "xargs" | "wc" | "stat" | "ls" | "file" | "basename" | "dirname" | "echo"
+            )
+        } else {
+            !matches!(cmd.as_str(), "wc" | "head" | "tail" | "uniq" | "cut" | "tr")
+        }
+    })
+}
+
 pub(super) fn check_workspace_root_sweep(
     parsed: &ParsedShell,
     metas: &[CmdMeta],
@@ -249,13 +305,14 @@ pub(super) fn check_workspace_root_sweep(
 
     let mut hits = Vec::new();
     let mut extra_find_hits: Vec<ShellTargetHit> = Vec::new();
-    let mut push_sweep = |tok: &str| {
+    let mut push_sweep_with_reason = |tok: &str, reason: &'static str| {
         let hit = ShellTargetHit {
             rule_id: "guard.shell.workspace-root-sweep",
             matched_token: tok.to_string(),
             intent: ScanIntent::ReadOnly,
-            non_grantable_reason: Some("workspace_root_secret_sweep"),
+            non_grantable_reason: Some(reason),
             is_dir_target: false,
+            allow_glob_guidance: false,
         };
         if !hits.contains(&hit) {
             hits.push(hit);
@@ -282,25 +339,55 @@ pub(super) fn check_workspace_root_sweep(
                 intent: ScanIntent::WriteOrExec,
                 non_grantable_reason: Some(reason_tag),
                 is_dir_target: false,
+                allow_glob_guidance: false,
             });
         }
 
+        let non_ro_pipe = pipe_group_has_non_ro_stage(parsed, metas, cmd_idx, cmd_word.pipe_group);
+        let default_sweep_reason = if non_ro_pipe {
+            "workspace_root_destructive_or_archive_sweep"
+        } else {
+            "workspace_root_secret_sweep"
+        };
+
         if is_grep_cmd(&base) {
-            scan_grep_sweep(&base, args, meta, ctx, &mut push_sweep);
+            scan_grep_sweep(&base, args, meta, ctx, &mut |t| {
+                push_sweep_with_reason(t, default_sweep_reason);
+            });
         } else if matches!(base.as_str(), "ag" | "ack") {
-            scan_ag_ack_sweep(args, ctx, &mut push_sweep);
+            scan_ag_ack_sweep(args, ctx, &mut |t| {
+                push_sweep_with_reason(t, default_sweep_reason);
+            });
         } else if matches!(base.as_str(), "fd" | "fdfind") {
-            scan_fd_sweep(args, meta, ctx, &mut push_sweep);
+            let has_fd_exec = args.iter().any(|w| {
+                matches!(w.assembled.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
+            });
+            let reason = if has_fd_exec || non_ro_pipe {
+                "workspace_root_destructive_or_archive_sweep"
+            } else {
+                "workspace_root_secret_sweep"
+            };
+            scan_fd_sweep(args, meta, ctx, &mut |t| push_sweep_with_reason(t, reason));
         } else if base == "find" {
-            scan_find_command(args, meta, ctx, &mut extra_find_hits, &mut push_sweep);
+            let reason = if meta.has_find_exec || non_ro_pipe {
+                "workspace_root_destructive_or_archive_sweep"
+            } else {
+                "workspace_root_secret_sweep"
+            };
+            scan_find_command(args, meta, ctx, &mut extra_find_hits, &mut |t| {
+                push_sweep_with_reason(t, reason);
+            });
         } else if base == "tar" {
-            scan_tar_sweep(args, ctx, &mut push_sweep);
+            scan_tar_sweep(args, ctx, &mut |t| {
+                push_sweep_with_reason(t, "workspace_root_destructive_or_archive_sweep");
+            });
         } else if matches!(base.as_str(), "zip" | "7z" | "7za" | "rsync") {
-            scan_archive_or_rsync_sweep(&base, args, ctx, &mut push_sweep);
+            scan_archive_or_rsync_sweep(&base, args, ctx, &mut |t| {
+                push_sweep_with_reason(t, "workspace_root_destructive_or_archive_sweep");
+            });
         }
     }
 
-    drop(push_sweep);
     for h in extra_find_hits {
         if !hits.contains(&h) {
             hits.push(h);
@@ -328,6 +415,7 @@ fn scan_find_command(
             intent: ScanIntent::WriteOrExec,
             non_grantable_reason: Some("find_symlink_follow"),
             is_dir_target: false,
+            allow_glob_guidance: false,
         });
     }
 
@@ -359,6 +447,7 @@ fn scan_find_command(
                     intent: ScanIntent::ReadOnly,
                     non_grantable_reason: Some("secret_search_pattern"),
                     is_dir_target: false,
+                    allow_glob_guidance: false,
                 });
             }
             continue;
@@ -382,6 +471,7 @@ fn scan_find_command(
                     intent: ScanIntent::ReadOnly,
                     non_grantable_reason: Some("secret_search_pattern"),
                     is_dir_target: false,
+                    allow_glob_guidance: false,
                 });
             }
             continue;

@@ -24,10 +24,11 @@ use super::home_env::{
 };
 use super::payload_and_patch::contains_inline_suppression_comment;
 use super::record_var_assign;
-use super::secret_globs::is_exec_env_var;
+use super::secret_globs::{is_exec_env_var, is_safe_ambiguous_ws_glob};
 use super::shell_cwd::{
     PendingCwdOp, ShellCwdState, SingleHit, check_single, check_word_hits,
-    is_ancestor_destructive_cmd, push_unique_hit,
+    is_ancestor_destructive_cmd, is_guidance_safe_cmd, push_unique_hit,
+    shell_has_mutation_or_interp,
 };
 use super::shell_lexer::{ParsedShell, ShellWord, parse_shell_command, parse_shell_command_ps};
 use super::shell_quotes::{extract_unquoted_heredoc_substs, scan_command_subtokens};
@@ -66,6 +67,7 @@ pub(crate) struct ShellTargetHit {
     pub(crate) intent: ScanIntent,
     pub(crate) non_grantable_reason: Option<&'static str>,
     pub(crate) is_dir_target: bool,
+    pub(crate) allow_glob_guidance: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -74,6 +76,7 @@ pub(crate) struct ShellScanOutcome {
     pub(crate) home_env_hit: Option<String>,
     pub(crate) target_hits: Vec<ShellTargetHit>,
     pub(crate) target_hits_overflow: bool,
+    pub(crate) overflow_saw_non_guidance_hit: bool,
 }
 
 impl ShellScanOutcome {
@@ -94,6 +97,7 @@ impl ShellScanOutcome {
             intent,
             non_grantable_reason,
             is_dir_target: false,
+            allow_glob_guidance: false,
         });
     }
 
@@ -106,10 +110,14 @@ impl ShellScanOutcome {
             if hit.intent == ScanIntent::WriteOrExec {
                 existing.intent = ScanIntent::WriteOrExec;
             }
+            existing.allow_glob_guidance &= hit.allow_glob_guidance;
             return;
         }
         if self.target_hits.len() >= MAX_SHELL_TARGET_HITS {
             self.target_hits_overflow = true;
+            if !hit.allow_glob_guidance {
+                self.overflow_saw_non_guidance_hit = true;
+            }
             return;
         }
         self.target_hits.push(hit);
@@ -299,6 +307,7 @@ fn scan_inline_script_secrets(
                     intent: ScanIntent::ReadOnly,
                     non_grantable_reason: Some("inline_script"),
                     is_dir_target: false,
+                    allow_glob_guidance: false,
                 },
             );
         }
@@ -450,10 +459,11 @@ struct ShellLoopState {
     env_saw_dd: bool,
     record_heredoc_cwds: bool,
     cmd_cwds: HashMap<usize, ShellCwdState>,
+    shell_has_mutation: bool,
 }
 
 impl ShellLoopState {
-    fn new(parsed: &ParsedShell) -> Self {
+    fn new(parsed: &ParsedShell, shell_has_mutation: bool) -> Self {
         let mut subshell_edges: Vec<(usize, usize)> = parsed
             .group_edges
             .iter()
@@ -475,6 +485,7 @@ impl ShellLoopState {
             env_saw_dd: false,
             record_heredoc_cwds: !parsed.heredoc_bodies.is_empty(),
             cmd_cwds: HashMap::new(),
+            shell_has_mutation,
         }
     }
 }
@@ -670,6 +681,7 @@ impl ShellScanCtx<'_, '_> {
                             intent,
                             non_grantable_reason: None,
                             is_dir_target: is_dir_hint,
+                            allow_glob_guidance: false,
                         });
                     } else {
                         self.out.set_home(matched_pat);
@@ -818,6 +830,12 @@ impl ShellScanCtx<'_, '_> {
             && !st.cursor.denies_git_dir_inspection(&word.assembled);
         let ancestor_guard =
             !ro && (is_ancestor_destructive_cmd(st.cursor.active_cmd(), meta) || meta.pipe_has_xargs);
+        let allow_glob_guidance = self.depth == 0
+            && !ro
+            && !ancestor_guard
+            && !word.is_redir_target
+            && !st.shell_has_mutation
+            && is_guidance_safe_cmd(st.cursor.active_cmd());
         let is_safe_validator_arg = if let Some(script_idx) = st.active_validator_script_idx {
             word_idx == script_idx
                 || (!word.had_cmd_subst
@@ -841,7 +859,14 @@ impl ShellScanCtx<'_, '_> {
         }
         let mut had_word_hit = false;
         if !skip_skill_arg {
-            for hit in check_word_hits(word, ro, ancestor_guard, eff_cwd, word_link_op, self.vars, self.ctx) {
+            for mut hit in check_word_hits(word, ro, ancestor_guard, eff_cwd, word_link_op, self.vars, self.ctx) {
+                if allow_glob_guidance
+                    && hit.rule_id == "guard.shell.protected-target"
+                    && hit.non_grantable_reason.is_none()
+                    && is_safe_ambiguous_ws_glob(&hit.matched_token, self.ctx)
+                {
+                    hit.allow_glob_guidance = true;
+                }
                 had_word_hit = true;
                 self.out.push_hit(hit);
             }
@@ -1015,6 +1040,7 @@ fn scan_inner(
         );
     }
     let metas = summarize_commands(parsed);
+    let shell_has_mutation = shell_has_mutation_or_interp(parsed, &metas);
     for sweep_hit in check_workspace_root_sweep(parsed, &metas, ctx) {
         out.push_hit(sweep_hit);
     }
@@ -1022,7 +1048,7 @@ fn scan_inner(
         .words
         .iter()
         .any(|w| w.assembled == "--config-env" || w.assembled.starts_with("--config-env="));
-    let mut st = ShellLoopState::new(parsed);
+    let mut st = ShellLoopState::new(parsed, shell_has_mutation);
     let mut state = ShellScanCtx {
         ctx,
         depth,
