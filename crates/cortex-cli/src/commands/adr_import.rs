@@ -564,7 +564,10 @@ fn run_adr_import_cli_verified(args: AdrImportArgs) -> ExitCode {
                 (
                     CanonicalExitCode::ShallowRepoOrUsage,
                     "CLI_USAGE_ERROR",
-                    "no ADR directory found; pass `--dir <PATH>` explicitly".to_string(),
+                    format!(
+                        "no conventional ADR directory found (probed: {}); pass `--dir <PATH>` explicitly",
+                        cortex_core::adr_dir_scan::ADR_AUTO_DISCOVERY_DIRS.join(", "),
+                    ),
                 )
             })?;
         if is_forbidden_import_source_dir(&resolved.rel_dir) {

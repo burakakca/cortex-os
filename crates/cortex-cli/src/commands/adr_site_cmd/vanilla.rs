@@ -201,6 +201,7 @@ pub(super) fn collect_vanilla_portal_adrs_nofollow(
         amendment_edges,
         policy_lock: env.policy_lock_opt.cloned(),
         solo_ledger_verified,
+        resolved_adr_dir: Some(resolved.rel_dir),
     })
 }
 

@@ -164,7 +164,7 @@ cortex doctor
 
 Existing repositories are never blocked by pre-existing technical debt—adopt CORTEX-OS one rung at a time:
 
-1. **Try zero-write on existing ADRs first:** If you already keep Nygard or MADR Markdown ADRs (`docs/decisions/`, `doc/adr/`, `doc/architecture/decisions/`, or `docs/adr/`), audit them read-only before running `cortex init`:
+1. **Try zero-write on existing ADRs first:** If you already keep Nygard or MADR Markdown ADRs (`docs/adr/`, `docs/decisions/`, `doc/adr/`, `doc/architecture/decisions/`, `docs/architecture-decisions/`, `docs/architecture/decisions/`, `docs/decision_records/`, or `adr/`), audit them read-only before running `cortex init`:
    ```bash
    cortex adr health --vanilla
    cortex adr site --vanilla --out ./adr-portal

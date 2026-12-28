@@ -34,7 +34,7 @@ impl VanillaAdrStatus {
             Self::Deprecated => "DEPRECATED",
             Self::Superseded => "SUPERSEDED",
             Self::Rejected => "REJECTED",
-            Self::Unknown => "UNVERIFIED",
+            Self::Unknown => "UNSPECIFIED",
         }
     }
 }
@@ -331,8 +331,68 @@ fn push_madr_list_field(meta: &mut MadrFallbackMeta, key: &str, items: Vec<Strin
     }
 }
 
-/// Strictly validate `YYYY-MM-DD` or RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ` / offset) calendar dates,
-/// returning normalized `"YYYY-MM-DD"`.
+fn is_date_annotation_tail(tail: &str) -> bool {
+    tail.starts_with(',')
+        || tail.starts_with(' ')
+        || tail.starts_with('\t')
+        || tail.starts_with('(')
+        || tail.starts_with("<!--")
+}
+
+fn has_valid_rfc3339_time_and_tail(trimmed: &str) -> bool {
+    let b = trimmed.as_bytes();
+    if b.len() < 20
+        || b[13] != b':'
+        || b[16] != b':'
+        || !b[11..13].iter().all(u8::is_ascii_digit)
+        || !b[14..16].iter().all(u8::is_ascii_digit)
+        || !b[17..19].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let (Ok(hh), Ok(mm), Ok(ss)) = (
+        trimmed[11..13].parse::<u32>(),
+        trimmed[14..16].parse::<u32>(),
+        trimmed[17..19].parse::<u32>(),
+    ) else {
+        return false;
+    };
+    if hh > 23 || mm > 59 || ss > 60 {
+        return false;
+    }
+    let mut rest = &trimmed[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return false;
+        }
+        rest = &after_dot[frac_len..];
+    }
+    let rb = rest.as_bytes();
+    let after_tz = if rb.first().is_some_and(|&c| c == b'Z' || c == b'z') {
+        &rest[1..]
+    } else if rb.len() >= 6
+        && (rb[0] == b'+' || rb[0] == b'-')
+        && rb[3] == b':'
+        && rb[1..3].iter().all(u8::is_ascii_digit)
+        && rb[4..6].iter().all(u8::is_ascii_digit)
+    {
+        let (Ok(oh), Ok(om)) = (rest[1..3].parse::<u32>(), rest[4..6].parse::<u32>()) else {
+            return false;
+        };
+        if oh > 23 || om > 59 {
+            return false;
+        }
+        &rest[6..]
+    } else {
+        return false;
+    };
+    after_tz.is_empty() || is_date_annotation_tail(after_tz)
+}
+
+/// Strictly validate a leading `YYYY-MM-DD` or RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ` / offset)
+/// calendar date (optionally followed by a delimiter-separated human annotation), returning
+/// normalized `"YYYY-MM-DD"`.
 pub fn parse_strict_vanilla_date(raw: &str) -> Option<String> {
     let trimmed = raw
         .trim()
@@ -349,45 +409,14 @@ pub fn parse_strict_vanilla_date(raw: &str) -> Option<String> {
     }
     let ymd_compact = format!("{}{}{}", &trimmed[0..4], &trimmed[5..7], &trimmed[8..10]);
     let (_, iso_date) = validate_utc_yyyymmdd(&ymd_compact).ok()?;
-    if b.len() == 10 {
+    let tail = &trimmed[10..];
+    if tail.is_empty() {
         return Some(iso_date);
     }
-    if !(b[10] == b'T' || b[10] == b't')
-        || b.len() < 20
-        || b[13] != b':'
-        || b[16] != b':'
-        || !b[11..13].iter().all(u8::is_ascii_digit)
-        || !b[14..16].iter().all(u8::is_ascii_digit)
-        || !b[17..19].iter().all(u8::is_ascii_digit)
-    {
-        return None;
+    if b[10] == b'T' || b[10] == b't' {
+        return has_valid_rfc3339_time_and_tail(trimmed).then_some(iso_date);
     }
-    let hh: u32 = trimmed.get(11..13)?.parse().ok()?;
-    let mm: u32 = trimmed.get(14..16)?.parse().ok()?;
-    let ss: u32 = trimmed.get(17..19)?.parse().ok()?;
-    if hh > 23 || mm > 59 || ss > 60 {
-        return None;
-    }
-    let mut rest = &trimmed[19..];
-    if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
-        if frac_len == 0 {
-            return None;
-        }
-        rest = &after_dot[frac_len..];
-    }
-    if rest.eq_ignore_ascii_case("z") {
-        return Some(iso_date);
-    }
-    let rb = rest.as_bytes();
-    if rb.len() == 6 && (rb[0] == b'+' || rb[0] == b'-') && rb[3] == b':' {
-        let oh: u32 = rest.get(1..3)?.parse().ok()?;
-        let om: u32 = rest.get(4..6)?.parse().ok()?;
-        if oh <= 23 && om <= 59 {
-            return Some(iso_date);
-        }
-    }
-    None
+    is_date_annotation_tail(tail).then_some(iso_date)
 }
 
 fn is_iso_date_prefix(rest: &str) -> bool {
@@ -531,18 +560,245 @@ fn extract_uid_token(text: &str) -> Option<String> {
 }
 
 fn extract_number_from_token(text: &str) -> Option<u64> {
-    for raw_tok in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
-        let stripped = if raw_tok.len() >= 4 && raw_tok.as_bytes()[0..4].eq_ignore_ascii_case(b"ADR-")
-        {
-            &raw_tok[4..]
-        } else {
-            raw_tok
-        };
+    let mut prev_was_adr = false;
+    for raw_tok in text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '#' | '/'))
+    {
+        if raw_tok.is_empty() {
+            continue;
+        }
+        let (explicit_prefix, stripped) =
+            if raw_tok.len() >= 4 && raw_tok.as_bytes()[0..4].eq_ignore_ascii_case(b"ADR-") {
+                (true, &raw_tok[4..])
+            } else if let Some(rest) = raw_tok.strip_prefix('#') {
+                (true, rest)
+            } else {
+                (prev_was_adr, raw_tok)
+            };
+        prev_was_adr = raw_tok.eq_ignore_ascii_case("adr");
         if (1..=6).contains(&stripped.len())
             && stripped.bytes().all(|b| b.is_ascii_digit())
             && let Ok(n) = stripped.parse::<u64>()
         {
+            // Skip bare 4-digit calendar years so prose dates do not trigger status-drift errors.
+            if !explicit_prefix && stripped.len() == 4 && (1900..=2100).contains(&n) {
+                continue;
+            }
             return Some(n);
+        }
+    }
+    None
+}
+
+fn strip_status_keyword<'a>(clean: &'a str, low: &str, kw: &str) -> Option<&'a str> {
+    if !low.starts_with(kw) {
+        return None;
+    }
+    let rest = clean.get(kw.len()..)?;
+    match rest.chars().next() {
+        None | Some(' ' | '\t' | ':' | '.' | ',' | ';' | '(' | '—' | '–') => Some(rest),
+        Some(_) => None,
+    }
+}
+
+fn split_top_level_semicolons(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth: usize = 0;
+    let mut start = 0usize;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '(' | '[' => depth = depth.saturating_add(1),
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => {
+                let seg = input[start..idx].trim();
+                if !seg.is_empty() {
+                    parts.push(seg);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn unwrap_leading_balanced_parens(input: &str) -> &str {
+    let trimmed = input.trim();
+    let Some(inner) = trimmed.strip_prefix('(') else {
+        return trimmed;
+    };
+    let mut depth: usize = 1;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return inner[..idx].trim();
+                }
+            }
+            _ => {}
+        }
+    }
+    inner.trim_end_matches(')').trim()
+}
+
+fn is_concise_status_tail(rest: &str) -> bool {
+    let t = rest.trim();
+    if t.is_empty() || t == "." {
+        return true;
+    }
+    if t.starts_with('(') {
+        let mut depth: usize = 0;
+        for (idx, ch) in t.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let after = t[idx + 1..].trim();
+                        return after.is_empty() || after == ".";
+                    }
+                }
+                _ => {}
+            }
+        }
+        return false;
+    }
+    let stripped = t.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ':' | ',' | '—' | '–' | '-')
+    });
+    let low = stripped.to_ascii_lowercase();
+    let after_prep = low
+        .strip_prefix("since ")
+        .or_else(|| low.strip_prefix("as of "))
+        .or_else(|| low.strip_prefix("on "))
+        .map(str::trim_start)
+        .unwrap_or(low.as_str());
+    let b = after_prep.as_bytes();
+    if b.len() >= 4 && b[0..4].iter().all(u8::is_ascii_digit) {
+        if b.len() == 4 || matches!(b[4], b'.' | b',' | b' ' | b'\t' | b'(') {
+            return true;
+        }
+        if b.len() >= 10
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && b[5..7].iter().all(u8::is_ascii_digit)
+            && b[8..10].iter().all(u8::is_ascii_digit)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_trailing_status_relation(
+    tail: &str,
+    superseded_by_refs: &mut Vec<VanillaStatusRef>,
+    supersedes_refs: &mut Vec<VanillaStatusRef>,
+) -> Option<VanillaAdrStatus> {
+    let lead = tail.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ':' | ';' | '—' | '–' | '-')
+    });
+    let unwrapped = unwrap_leading_balanced_parens(lead);
+    if unwrapped.is_empty() {
+        return None;
+    }
+    let low = unwrapped.to_ascii_lowercase();
+    for kw in [
+        "partially superseded by",
+        "partially superceded by",
+        "superseded by",
+        "superceded by",
+    ] {
+        if let Some(rest) = strip_status_keyword(unwrapped, &low, kw) {
+            superseded_by_refs.extend(extract_status_refs_from_tail(rest.trim()));
+            return Some(VanillaAdrStatus::Superseded);
+        }
+    }
+    for kw in ["supersedes", "supercedes"] {
+        if let Some(rest) = strip_status_keyword(unwrapped, &low, kw) {
+            supersedes_refs.extend(extract_status_refs_from_tail(rest.trim()));
+            return None;
+        }
+    }
+    None
+}
+
+fn classify_single_status_clause(
+    clause: &str,
+    superseded_by_refs: &mut Vec<VanillaStatusRef>,
+    supersedes_refs: &mut Vec<VanillaStatusRef>,
+) -> Option<VanillaAdrStatus> {
+    let clean = clause.trim_matches('*').trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let low = clean.to_ascii_lowercase();
+    for kw in [
+        "partially superseded by",
+        "partially superceded by",
+        "superseded by",
+        "superceded by",
+    ] {
+        if let Some(rest) = strip_status_keyword(clean, &low, kw) {
+            superseded_by_refs.extend(extract_status_refs_from_tail(rest.trim()));
+            return Some(VanillaAdrStatus::Superseded);
+        }
+    }
+    for kw in [
+        "partially superseded",
+        "partially superceded",
+        "superseded",
+        "superceded",
+    ] {
+        if let Some(rest) = strip_status_keyword(clean, &low, kw) {
+            if let Some((_, tail)) = rest.split_once(':') {
+                superseded_by_refs.extend(extract_status_refs_from_tail(tail.trim()));
+            }
+            return Some(VanillaAdrStatus::Superseded);
+        }
+    }
+    for kw in ["supersedes", "supercedes"] {
+        if let Some(rest) = strip_status_keyword(clean, &low, kw) {
+            supersedes_refs.extend(extract_status_refs_from_tail(rest.trim()));
+            return None;
+        }
+    }
+    if strip_status_keyword(clean, &low, "amends").is_some()
+        || strip_status_keyword(clean, &low, "amended by").is_some()
+    {
+        return None;
+    }
+    if strip_status_keyword(clean, &low, "deprecated").is_some() {
+        return Some(VanillaAdrStatus::Deprecated);
+    }
+    if strip_status_keyword(clean, &low, "rejected").is_some() {
+        return Some(VanillaAdrStatus::Rejected);
+    }
+    for kw in ["accepted", "approved", "partially implemented", "implemented"] {
+        if let Some(rest) = strip_status_keyword(clean, &low, kw) {
+            if let Some(retired) =
+                extract_trailing_status_relation(rest, superseded_by_refs, supersedes_refs)
+            {
+                return Some(retired);
+            }
+            return Some(VanillaAdrStatus::Accepted);
+        }
+    }
+    for kw in ["active", "final"] {
+        if let Some(rest) = strip_status_keyword(clean, &low, kw)
+            && is_concise_status_tail(rest)
+        {
+            return Some(VanillaAdrStatus::Accepted);
+        }
+    }
+    for kw in ["proposed", "proposal", "draft", "placeholder"] {
+        if strip_status_keyword(clean, &low, kw).is_some() {
+            return Some(VanillaAdrStatus::Proposed);
         }
     }
     None
@@ -553,71 +809,33 @@ fn classify_status_line(
     superseded_by_refs: &mut Vec<VanillaStatusRef>,
     supersedes_refs: &mut Vec<VanillaStatusRef>,
 ) -> Option<VanillaAdrStatus> {
-    let clean = strip_leading_list_and_bold(line)
-        .trim_matches('*')
-        .trim();
+    let clean = strip_leading_list_and_bold(line).trim_matches('*').trim();
     if clean.is_empty() {
         return None;
     }
-    let low = clean.to_ascii_lowercase();
-    if low.starts_with("superseded by") || low.starts_with("superceded by") {
-        let tail = clean.get(13..).unwrap_or("").trim();
-        superseded_by_refs.extend(extract_status_refs_from_tail(tail));
-        return Some(VanillaAdrStatus::Superseded);
-    }
-    if low == "superseded"
-        || low.starts_with("superseded ")
-        || low.starts_with("superseded:")
-        || low.starts_with("superseded.")
-        || low.starts_with("superseded,")
-        || low.starts_with("superceded")
-    {
-        if let Some((_, tail)) = clean.split_once(':') {
-            superseded_by_refs.extend(extract_status_refs_from_tail(tail.trim()));
+    let mut merged = VanillaAdrStatus::Unknown;
+    for clause in split_top_level_semicolons(clean) {
+        if let Some(st) =
+            classify_single_status_clause(clause, superseded_by_refs, supersedes_refs)
+        {
+            merged = merge_status_history(merged, st);
         }
-        return Some(VanillaAdrStatus::Superseded);
     }
-    if low.starts_with("supersedes ") || low.starts_with("supercedes ") {
-        let tail = clean.get(10..).unwrap_or("").trim();
-        supersedes_refs.extend(extract_status_refs_from_tail(tail));
-        return None;
-    }
-    if low.starts_with("amends ") || low.starts_with("amended by") {
-        return None;
-    }
-    if low == "deprecated"
-        || low.starts_with("deprecated ")
-        || low.starts_with("deprecated:")
-        || low.starts_with("deprecated.")
-    {
-        return Some(VanillaAdrStatus::Deprecated);
-    }
-    if low == "rejected"
-        || low.starts_with("rejected ")
-        || low.starts_with("rejected:")
-        || low.starts_with("rejected.")
-    {
-        return Some(VanillaAdrStatus::Rejected);
-    }
-    if low == "accepted"
-        || low.starts_with("accepted ")
-        || low.starts_with("accepted:")
-        || low.starts_with("accepted.")
-        || low == "approved"
-        || low.starts_with("approved ")
-    {
-        return Some(VanillaAdrStatus::Accepted);
-    }
-    if low == "proposed"
-        || low.starts_with("proposed ")
-        || low.starts_with("proposed:")
-        || low.starts_with("proposed.")
-        || low == "draft"
-        || low.starts_with("draft ")
-    {
-        return Some(VanillaAdrStatus::Proposed);
-    }
-    None
+    (merged != VanillaAdrStatus::Unknown).then_some(merged)
+}
+
+const KNOWN_ADR_SECTION_HEADINGS: &[&str] = &[
+    "status", "context", "context and problem statement", "problem", "problem statement",
+    "decision", "decisions", "decision drivers", "decision outcome", "considered options",
+    "alternatives", "alternatives considered", "consequences", "pros and cons of the options",
+    "background", "motivation", "summary", "overview", "proposal", "implementation", "rationale",
+    "more information", "links", "references", "notes", "metadata", "steelman coverage",
+];
+
+fn is_known_adr_section_heading(heading: &str) -> bool {
+    KNOWN_ADR_SECTION_HEADINGS
+        .iter()
+        .any(|h| heading.eq_ignore_ascii_case(h))
 }
 
 fn merge_status_history(current: VanillaAdrStatus, next: VanillaAdrStatus) -> VanillaAdrStatus {
@@ -653,10 +871,13 @@ fn scan_vanilla_body_metadata(body: &str) -> BodyMetadataScan {
     let mut open_fence: Option<(u8, usize)> = None;
     let mut in_status_section = false;
     let mut seen_h2 = false;
+    let mut seen_body_content = false;
+    let mut h2_used_as_title = false;
 
     for raw_line in body.lines() {
         let trimmed = raw_line.trim();
         if let Some((ch, len)) = fence_marker(trimmed) {
+            seen_body_content = true;
             match open_fence {
                 None => open_fence = Some((ch, len)),
                 Some((och, olen)) if och == ch && len >= olen && trimmed[len..].trim().is_empty() => {
@@ -670,6 +891,7 @@ fn scan_vanilla_body_metadata(body: &str) -> BodyMetadataScan {
             continue;
         }
         if let Some(h1) = trimmed.strip_prefix("# ") {
+            seen_body_content = true;
             if scan.h1_title.is_none() {
                 let t = h1.trim();
                 if !t.is_empty() {
@@ -679,10 +901,30 @@ fn scan_vanilla_body_metadata(body: &str) -> BodyMetadataScan {
             continue;
         }
         if let Some(h2) = trimmed.strip_prefix("## ") {
+            let h2_trimmed = h2.trim();
+            if !seen_body_content
+                && !h2_trimmed.is_empty()
+                && !is_known_adr_section_heading(h2_trimmed)
+            {
+                scan.h1_title = Some(h2_trimmed.to_string());
+                seen_body_content = true;
+                h2_used_as_title = true;
+                continue;
+            }
+            seen_body_content = true;
             seen_h2 = true;
-            in_status_section = h2.trim().eq_ignore_ascii_case("status");
+            in_status_section = h2_trimmed.eq_ignore_ascii_case("status");
             continue;
         }
+        if h2_used_as_title
+            && let Some(h3) = trimmed.strip_prefix("### ")
+        {
+            seen_body_content = true;
+            seen_h2 = true;
+            in_status_section = h3.trim().eq_ignore_ascii_case("status");
+            continue;
+        }
+        seen_body_content = true;
         if !seen_h2 || in_status_section {
             if scan.body_date.is_none()
                 && let Some(d) = extract_key_value_from_meta_line(trimmed, "date")
@@ -968,5 +1210,174 @@ mod tests {
             extract_vanilla_numeric_prefix("docs/adr/ADR-20261215-2C9408-slug.md"),
             None
         );
+    }
+
+    #[test]
+    fn parses_annotated_leading_iso_dates_and_rejects_malformed_inputs() {
+        for (input, expected) in [
+            ("2026-11-12", Some("2026-11-12")),
+            (
+                "2026-11-12, revised 2026-11-25 for the one-layer format",
+                Some("2026-11-12"),
+            ),
+            ("2026-11-12 (updated)", Some("2026-11-12")),
+            ("2026-11-12 <!-- optional -->", Some("2026-11-12")),
+            ("2026-11-12<!-- note -->", Some("2026-11-12")),
+            ("2026-11-12T10:00:00Z (revised)", Some("2026-11-12")),
+            ("2026-11-12T10:00:00+02:00, amended", Some("2026-11-12")),
+            ("[YYYY-MM-DD]", None),
+            ("{YYYY-MM-DD}", None),
+            ("2024-02-30", None),
+            ("2024-02-30, revised", None),
+            ("2026-11-12T99:99:99Z", None),
+            ("2026-11-12T10:00:00", None),
+            ("2026-11-12T10:00:00Zextra", None),
+            ("2026-11-120", None),
+            ("2026-11-12-extra", None),
+            ("2026-11-12/2026-11-13", None),
+        ] {
+            assert_eq!(
+                parse_strict_vanilla_date(input).as_deref(),
+                expected,
+                "date input `{input}`"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_compound_bidirectional_partially_superseded_and_lifecycle_statuses() {
+        // Semicolon compound status (`accepted; supersedes ADR-0045`).
+        let semi = "---\nstatus: \"accepted; supersedes ADR-0045\"\n---\n# Positional arg\n";
+        let p1 = parse_vanilla_adr(semi, "docs/decisions/0057-positional.md");
+        assert_eq!(p1.status, VanillaAdrStatus::Accepted);
+        assert_eq!(p1.supersedes_refs.len(), 1);
+        assert_eq!(p1.supersedes_refs[0].raw_label, "ADR-0045");
+        assert_eq!(p1.supersedes_refs[0].numeric_ref, Some(45));
+
+        // Parenthesized trailing supersedes strips closing `)` cleanly.
+        let paren_sup = "---\nstatus: accepted (supersedes ADR-0045)\n---\n# Paren\n";
+        let p2 = parse_vanilla_adr(paren_sup, "docs/decisions/0058-paren.md");
+        assert_eq!(p2.status, VanillaAdrStatus::Accepted);
+        assert_eq!(p2.supersedes_refs.len(), 1);
+        assert_eq!(p2.supersedes_refs[0].raw_label, "ADR-0045");
+        assert_eq!(p2.supersedes_refs[0].numeric_ref, Some(45));
+
+        // Bidirectional trailing `superseded by` upgrades `accepted` to `Superseded`.
+        for raw in [
+            "---\nstatus: \"accepted, superseded by ADR-0099\"\n---\n# T\n",
+            "---\nstatus: \"accepted (superseded by ADR-0099)\"\n---\n# T\n",
+        ] {
+            let p = parse_vanilla_adr(raw, "docs/decisions/0010-old.md");
+            assert_eq!(p.status, VanillaAdrStatus::Superseded);
+            assert_eq!(p.superseded_by_refs.len(), 1);
+            assert_eq!(p.superseded_by_refs[0].raw_label, "ADR-0099");
+            assert_eq!(p.superseded_by_refs[0].numeric_ref, Some(99));
+        }
+
+        // `partially superseded by ADR-0084` -> `Superseded` with ref `84`.
+        let partial = "---\nstatus: partially superseded by ADR-0084\n---\n# Zotero\n";
+        let p3 = parse_vanilla_adr(partial, "docs/decisions/0068-zotero.md");
+        assert_eq!(p3.status, VanillaAdrStatus::Superseded);
+        assert_eq!(p3.superseded_by_refs.len(), 1);
+        assert_eq!(p3.superseded_by_refs[0].numeric_ref, Some(84));
+
+        // Bare 4-digit year / slash date must NOT emit false numeric_ref; explicit prefix still does.
+        let yr1 = "# T\n\n## Status\n\nPartially superseded in 2024\n";
+        let yr2 = "# T\n\n## Status\n\nSuperseded on 2024/05/01\n";
+        assert!(parse_vanilla_adr(yr1, "docs/adr/0001-a.md").superseded_by_refs.is_empty());
+        assert!(parse_vanilla_adr(yr2, "docs/adr/0002-b.md").superseded_by_refs.is_empty());
+        assert_eq!(extract_number_from_token("ADR-2024"), Some(2024));
+        assert_eq!(extract_number_from_token("#2024"), Some(2024));
+        assert_eq!(extract_number_from_token("ADR 2024"), Some(2024));
+
+        // Synonyms & prose guards + `UNSPECIFIED` stage label.
+        assert_eq!(
+            parse_vanilla_adr("# T\n\n## Status\n\nProposal\n", "a.md").status,
+            VanillaAdrStatus::Proposed
+        );
+        assert_eq!(
+            parse_vanilla_adr("# T\n\n## Status\n\nPlaceholder\n", "a.md").status,
+            VanillaAdrStatus::Proposed
+        );
+        assert_eq!(
+            parse_vanilla_adr(
+                "# Deprecate Hawk\n\n- Status: Partially Implemented (2026-04-23) — client migration\n",
+                "0022-hawk.md"
+            )
+            .status,
+            VanillaAdrStatus::Accepted
+        );
+        assert_eq!(
+            parse_vanilla_adr("# T\n\n## Status\n\nImplemented\n", "a.md").status,
+            VanillaAdrStatus::Accepted
+        );
+        assert_eq!(
+            parse_vanilla_adr("# T\n\n## Status\n\nActive (2026)\n", "a.md").status,
+            VanillaAdrStatus::Accepted
+        );
+        assert_eq!(
+            parse_vanilla_adr("# T\n\n## Status\n\nFinal.\n", "a.md").status,
+            VanillaAdrStatus::Accepted
+        );
+        // Free-form prose beginning with `Active`/`Final` MUST NOT promote `Proposed` to `Accepted`.
+        assert_eq!(
+            parse_vanilla_adr("# T\n\n## Status\n\nProposed\n\nActive discussion ongoing\n", "a.md")
+                .status,
+            VanillaAdrStatus::Proposed
+        );
+        assert_eq!(
+            parse_vanilla_adr("# T\n\n## Status\n\nProposed\n\nFinal decision pending\n", "a.md")
+                .status,
+            VanillaAdrStatus::Proposed
+        );
+        assert_eq!(
+            parse_vanilla_adr("# T\n\n## Status\n\nactive-record\n", "a.md").status,
+            VanillaAdrStatus::Unknown
+        );
+        assert_eq!(VanillaAdrStatus::Unknown.as_stage_status(), "UNSPECIFIED");
+    }
+
+    #[test]
+    fn handles_line_one_h2_title_and_h3_status_without_hiding_top_metadata() {
+        let fxa42 = "\
+## ADR 42: Evaluate Strategy for OAuth Implementation
+
+Status: accepted (not implemented as of 2026-11; tracked in [FXA-7218](https://example.test/FXA-7218))
+Deciders: Alice, Bob
+Date: 2024-03-21
+
+## Context and Problem Statement
+
+Details here.
+";
+        let p = parse_vanilla_adr(fxa42, "docs/adr/0042-oauth.md");
+        assert_eq!(p.title, "ADR 42: Evaluate Strategy for OAuth Implementation");
+        assert_eq!(p.status, VanillaAdrStatus::Accepted);
+        assert_eq!(p.valid_date_ymd.as_deref(), Some("2024-03-21"));
+        assert!(!p.has_invalid_date);
+        assert!(p.superseded_by_refs.is_empty());
+        assert!(p.supersedes_refs.is_empty());
+
+        // `## ` title paired with `### Status` and `### Context`.
+        let h3_doc = "\
+## ADR 43: H3 Status Layout
+
+### Status
+
+Accepted
+
+### Context
+
+Rejected option mentioned in prose.
+";
+        let p_h3 = parse_vanilla_adr(h3_doc, "docs/adr/0043-h3.md");
+        assert_eq!(p_h3.title, "ADR 43: H3 Status Layout");
+        assert_eq!(p_h3.status, VanillaAdrStatus::Accepted);
+
+        // Opening `## Status` is a known section heading, NEVER a document title.
+        let status_first = "## Status\n\nAccepted\n";
+        let p_sf = parse_vanilla_adr(status_first, "docs/adr/0044-status-first.md");
+        assert_eq!(p_sf.title, "0044-status-first");
+        assert_eq!(p_sf.status, VanillaAdrStatus::Accepted);
     }
 }

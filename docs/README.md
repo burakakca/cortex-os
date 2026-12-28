@@ -66,7 +66,7 @@ To prevent documentation drift, each cross-cutting topic has **one canonical own
 | **Epistemic Trust Tiers, Passive Policy & Quantitative Eval Gates** | [Epistemic Acceptance Gates](./internals/epistemic-acceptance-gates.md) |
 | **Single `.cortex/` Root Directory Consolidation Plan (v4)** | [v4 Single `.cortex/` Directory Roadmap](./internals/v4-single-cortex-directory-roadmap.md) |
 | **Contributor DCO, Modularity Ratchet & PR Gates** | [Contributing Guide](../CONTRIBUTING.md) |
-| **Complete Sealed ADR Registry (`ADR-0001..ADR-20261228-A1E4E5`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
+| **Complete Sealed ADR Registry (`ADR-0001..ADR-20261228-286FA6`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
 
 </details>
 
@@ -77,7 +77,7 @@ To prevent documentation drift, each cross-cutting topic has **one canonical own
 Sealed `HUMAN_VERIFIED` ADRs in `docs/adr/` document every major architectural decision in CORTEX-OS itself and are strictly append-only and cryptographically immutable (`stamped_blake3` / `cortex_bound_blake3`). This section is the **sole** canonical ADR registry across all living documentation.
 
 <details>
-<summary><strong>Browse all 72 sealed ADRs (ADR-0001 .. ADR-20261228-A1E4E5)</strong></summary>
+<summary><strong>Browse all 73 sealed ADRs (ADR-0001 .. ADR-20261228-286FA6)</strong></summary>
 
 | UID | Release | Summary |
 | :--- | :---: | :--- |
@@ -153,5 +153,6 @@ Sealed `HUMAN_VERIFIED` ADRs in `docs/adr/` document every major architectural d
 | [ADR-20261227-84F0B9](./adr/ADR-20261227-84F0B9-zero-write-vanilla-adr-onboarding-and-import.md) | `v3.23.0` | Zero-write `--vanilla` ADR health/portal onboarding for existing Nygard/MADR repos, confined `--dir` & human-only `cortex adr import` |
 | [ADR-20261227-E037AA](./adr/ADR-20261227-E037AA-buffer-only-passive-shadow-and-inbox-signal.md) | `v3.23.0` | Buffer-only passive Tier-2 shadow corroboration (`0` passive Tier-1 writes), zero-model Q8 clustering, explicit `--stage-shadow` & quiet `cortex inbox` footer |
 | [ADR-20261228-A1E4E5](./adr/ADR-20261228-A1E4E5-proportionate-pretooluse-shell-guardrail-boundary.md) | `v3.23.0` | Proportionate `PreToolUse` shell and inline-script guardrail boundary retiring speculative adversarial WAF heuristics while preserving direct guardrails |
+| [ADR-20261228-286FA6](./adr/ADR-20261228-286FA6-vanilla-adr-discovery-boilerplate-and-parser-amendment.md) | `v3.23.0` | Vanilla ADR 8-path opt-in auto-discovery, zero-FP boilerplate template filter, annotated date/status parser refinements & `UNSPECIFIED` stage label |
 
 </details>

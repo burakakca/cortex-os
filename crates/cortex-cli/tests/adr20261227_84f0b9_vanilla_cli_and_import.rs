@@ -526,3 +526,164 @@ fn review_regression_m1_l1_policy_lock_order_noncanonical_lifecycle_and_position
         String::from_utf8_lossy(&pos_lint.stdout)
     );
 }
+
+#[test]
+fn vanilla_missing_dir_hints_unspecified_badge_and_template_stamp_safety() {
+    let tmp = TempDir::new("vanilla-amendment-cli");
+    let empty_ws = tmp.path().join("empty-ws");
+    let ch = tmp.path().join("ch");
+    fs::create_dir_all(&empty_ws).unwrap();
+
+    // 1. Empty workspace: `adr health --vanilla` exits 0 with actionable `dir=<none>` hint,
+    //    while `--json` stays pure JSON with no hint text.
+    let h_text = run_cortex(&empty_ws, &ch, &["adr", "health", "--vanilla"], &[]);
+    assert!(h_text.status.success());
+    let h_stdout = String::from_utf8_lossy(&h_text.stdout);
+    assert!(h_stdout.contains("dir=<none>"), "{h_stdout}");
+    assert!(
+        h_stdout.contains("hint: no conventional ADR directory found")
+            && h_stdout.contains("docs/architecture-decisions")
+            && h_stdout.contains("pass `--dir <PATH>`"),
+        "{h_stdout}"
+    );
+
+    let h_json_out = run_cortex(&empty_ws, &ch, &["adr", "health", "--vanilla", "--json"], &[]);
+    assert!(h_json_out.status.success());
+    let h_val: serde_json::Value = serde_json::from_slice(&h_json_out.stdout).unwrap();
+    assert_eq!(h_val["summary"]["vanilla_mode"], true);
+    assert!(h_val["summary"]["resolved_adr_dir"].is_null());
+
+    // 2. Empty workspace: `adr site --vanilla` exits 0 with identical hint in text mode only.
+    let empty_site_out = tmp.path().join("empty-site");
+    let s_text = run_cortex(
+        &empty_ws,
+        &ch,
+        &["adr", "site", "--vanilla", "--out", empty_site_out.to_str().unwrap()],
+        &[],
+    );
+    assert!(s_text.status.success());
+    let s_stdout = String::from_utf8_lossy(&s_text.stdout);
+    assert!(
+        s_stdout.contains("hint: no conventional ADR directory found")
+            && s_stdout.contains("pass `--dir <PATH>`"),
+        "{s_stdout}"
+    );
+
+    // 3. Real ADR dir with 0 visible ADRs MUST NOT emit the missing-dir hint.
+    let real_empty_ws = tmp.path().join("real-empty-dir");
+    fs::create_dir_all(real_empty_ws.join("adr")).unwrap();
+    let real_empty_out = tmp.path().join("real-empty-site");
+    let s_real = run_cortex(
+        &real_empty_ws,
+        &ch,
+        &["adr", "site", "--vanilla", "--out", real_empty_out.to_str().unwrap()],
+        &[],
+    );
+    assert!(s_real.status.success());
+    let s_real_stdout = String::from_utf8_lossy(&s_real.stdout);
+    assert!(
+        !s_real_stdout.contains("no conventional ADR directory found"),
+        "existing empty adr/ dir must not print missing-dir hint: {s_real_stdout}"
+    );
+
+    // 4. `adr site --vanilla`: renders `UNSPECIFIED` + `VANILLA_UNVERIFIED` on status-free ADR,
+    //    skips `template.md`/`adr000-template.md`, and keeps `0015-email-template.md`.
+    let site_ws = tmp.path().join("site-ws");
+    let site_out = tmp.path().join("site-out");
+    fs::create_dir_all(site_ws.join("docs/decision_records")).unwrap();
+    fs::write(
+        site_ws.join("docs/decision_records/template.md"),
+        "# Template\n",
+    )
+    .unwrap();
+    fs::write(
+        site_ws.join("docs/decision_records/adr000-template.md"),
+        "# Zero Template\n",
+    )
+    .unwrap();
+    fs::write(
+        site_ws.join("docs/decision_records/0015-email-template.md"),
+        "# 15. Email Template\n\nNo explicit status here.\n",
+    )
+    .unwrap();
+    let s_ok = run_cortex(
+        &site_ws,
+        &ch,
+        &[
+            "adr",
+            "site",
+            "--vanilla",
+            "--out",
+            site_out.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert!(s_ok.status.success(), "stderr={}", String::from_utf8_lossy(&s_ok.stderr));
+    let portal: PortalData =
+        serde_json::from_str(&fs::read_to_string(site_out.join("portal-data.json")).unwrap())
+            .unwrap();
+    assert_eq!(portal.adrs.len(), 1, "{:?}", portal.adrs);
+    assert_eq!(portal.adrs[0].title, "15. Email Template");
+    assert_eq!(portal.adrs[0].stage_status, "UNSPECIFIED");
+    assert_eq!(portal.adrs[0].epistemic_status, "VANILLA_UNVERIFIED");
+
+    // 5. `adr stamp --staged` skips plain `docs/adr/template.md` while failing closed on
+    //    CORTEX-keyed `docs/adr/template.md`.
+    let stamp_ws = tmp.path().join("stamp-ws");
+    fs::create_dir_all(stamp_ws.join("docs/adr")).unwrap();
+    fs::write(stamp_ws.join("docs/adr/template.md"), "# Plain Template\n").unwrap();
+    fs::write(
+        stamp_ws.join("docs/adr/0001-real.md"),
+        "---\nuid: ADR-0001-REAL\ntitle: \"Real\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: PROVISIONAL\nsensitivity: public\nvalid_from: 2026-12-28\n---\n\n## Decision\nOk.\n",
+    )
+    .unwrap();
+    init_git_repo(&stamp_ws);
+    fs::write(stamp_ws.join("docs/adr/template.md"), "# Plain Template v2\n").unwrap();
+    fs::write(
+        stamp_ws.join("docs/adr/0001-real.md"),
+        "---\nuid: ADR-0001-REAL\ntitle: \"Real\"\nnode_type: DECISION\nreversibility: one_way_door\nepistemic_status: PROVISIONAL\nsensitivity: public\nvalid_from: 2026-12-28\n---\n\n## Decision\nOk v2.\n",
+    )
+    .unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&stamp_ws)
+            .args(["add", "docs/adr/template.md", "docs/adr/0001-real.md"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let rep = stamp_staged_adr_files(&stamp_ws, "2026-12-28T12:00:00Z").expect("stamp ok");
+    assert_eq!(rep.stamped.len(), 1);
+    assert_eq!(rep.stamped[0].relative_path, "docs/adr/0001-real.md");
+
+    // CORTEX-keyed `template.md` with unstaged modification MUST fail closed (NOT skipped!).
+    fs::write(
+        stamp_ws.join("docs/adr/template.md"),
+        "---\nuid: ADR-TEMPLATE-KEYED\nepistemic_status: PROVISIONAL\n---\n# Keyed\n",
+    )
+    .unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&stamp_ws)
+            .args(["add", "docs/adr/template.md"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        stamp_ws.join("docs/adr/template.md"),
+        "---\nuid: ADR-TEMPLATE-KEYED\nepistemic_status: PROVISIONAL\n---\n# Keyed dirty\n",
+    )
+    .unwrap();
+    assert!(
+        stamp_staged_adr_files(&stamp_ws, "2026-12-28T12:00:00Z").is_err(),
+        "CORTEX-keyed template.md must never be skipped by stamp_staged_adr_files"
+    );
+
+    // 6. `adr lint` missing auto-discovery message suggests `--dir <PATH>`.
+    let lint_missing = run_cortex(&empty_ws, &ch, &["adr", "lint"], &[]);
+    assert_eq!(lint_missing.status.code(), Some(64));
+    let lint_stderr = String::from_utf8_lossy(&lint_missing.stderr);
+    assert!(lint_stderr.contains("--dir <PATH>"), "{lint_stderr}");
+}

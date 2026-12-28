@@ -21,10 +21,14 @@ pub const ADR_AUTO_DISCOVERY_DIRS: &[&str] = &[
     "docs/decisions",
     "doc/adr",
     "doc/architecture/decisions",
+    "docs/architecture-decisions",
+    "docs/architecture/decisions",
+    "docs/decision_records",
+    "adr",
 ];
 
 /// Maximum leading bytes inspected to decide whether an oversized boilerplate file
-/// (`README.md`, `index.md`, `adr-template.md`) carries CORTEX frontmatter.
+/// (README, index, or template Markdown doc) carries CORTEX frontmatter.
 pub const MAX_BOILERPLATE_HEADER_PEEK_BYTES: usize = 4 * 1024;
 
 const CORTEX_FRONTMATTER_KEYS: &[&str] = &[
@@ -176,13 +180,60 @@ pub fn is_staged_adr_candidate_path(rel_path: &str) -> bool {
         || segs[0].eq_ignore_ascii_case("adr")
 }
 
-/// Return `true` when `path`'s leaf filename is a conventional non-ADR index/README/template doc.
+fn is_placeholder_numbered_template_stem(stem: &str) -> bool {
+    let rest = match stem.strip_prefix("adr") {
+        Some(after_adr) => after_adr
+            .strip_prefix('-')
+            .or_else(|| after_adr.strip_prefix('_'))
+            .unwrap_or(after_adr),
+        None => stem,
+    };
+    let Some(sep_idx) = rest.find(['-', '_']) else {
+        return false;
+    };
+    let prefix = &rest[..sep_idx];
+    let suffix = &rest[sep_idx + 1..];
+    if prefix.is_empty() {
+        return false;
+    }
+    let bytes = prefix.as_bytes();
+    let all_placeholder = bytes.iter().all(|&b| b == b'0')
+        || bytes.iter().all(|&b| b == b'n')
+        || bytes.iter().all(|&b| b == b'x');
+    all_placeholder
+        && matches!(
+            suffix,
+            "template" | "adr-template" | "adr_template" | "madr-template" | "madr_template"
+        )
+}
+
+/// Return `true` when `path`'s leaf filename is a conventional non-ADR index, README, or
+/// unnumbered/zero-placeholder template Markdown doc (never matching real numbered ADRs).
 pub fn is_boilerplate_adr_leaf(path: &Path) -> bool {
-    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-        n.eq_ignore_ascii_case("readme.md")
-            || n.eq_ignore_ascii_case("index.md")
-            || n.eq_ignore_ascii_case("adr-template.md")
-    })
+    if !is_markdown_adr_extension(path) {
+        return false;
+    }
+    let Some(stem) = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
+        return false;
+    };
+    matches!(
+        stem.as_str(),
+        "readme"
+            | "index"
+            | "template"
+            | "adr-template"
+            | "adr_template"
+            | "madr-template"
+            | "madr_template"
+            | "decision-template"
+            | "decision_template"
+            | "record-template"
+            | "record_template"
+    ) || is_placeholder_numbered_template_stem(&stem)
 }
 
 pub(crate) fn line_leading_spaces(line: &str) -> usize {
@@ -302,8 +353,8 @@ fn is_oversized_boilerplate_head_bytes(peek: &[u8]) -> bool {
     false
 }
 
-/// Return `true` iff `rel_path` is a boilerplate leaf (`README.md`, `index.md`, `adr-template.md`)
-/// whose staged Git index blob (`:0:<rel_path>`) carries no CORTEX frontmatter markers.
+/// Return `true` iff `rel_path` is a conventional non-ADR boilerplate leaf whose staged Git
+/// index blob (`:0:<rel_path>`) carries no CORTEX frontmatter markers.
 pub fn is_staged_boilerplate_blob(repo_root: &Path, rel_path: &str) -> bool {
     let p = Path::new(rel_path);
     if !is_boilerplate_adr_leaf(p) {
@@ -345,8 +396,8 @@ pub fn is_staged_boilerplate_blob(repo_root: &Path, rel_path: &str) -> bool {
     std::str::from_utf8(&buf).is_ok_and(|txt| is_skippable_non_adr_boilerplate(p, txt))
 }
 
-/// Return `true` iff `path` is a conventional non-ADR boilerplate file (`README.md`, `index.md`,
-/// `adr-template.md`) without any CORTEX frontmatter keys.
+/// Return `true` iff `path` is a conventional non-ADR boilerplate file (README, index, or
+/// unnumbered/placeholder template) without any CORTEX frontmatter keys.
 pub fn is_skippable_non_adr_boilerplate(path: &Path, raw: &str) -> bool {
     is_boilerplate_adr_leaf(path) && !has_cortex_frontmatter_markers(raw)
 }
@@ -973,5 +1024,144 @@ mod tests {
         assert!(has_cortex_frontmatter_markers("---\nuid: ADR-1\n# unclosed\n"));
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn resolves_all_eight_auto_discovery_dirs_with_precedence_and_non_vanilla_isolation() {
+        assert_eq!(
+            ADR_AUTO_DISCOVERY_DIRS,
+            &[
+                "docs/adr",
+                "docs/decisions",
+                "doc/adr",
+                "doc/architecture/decisions",
+                "docs/architecture-decisions",
+                "docs/architecture/decisions",
+                "docs/decision_records",
+                "adr",
+            ]
+        );
+        let euid = current_euid();
+
+        // Each newly added OSS convention is discovered strictly when `allow_auto_discovery == true`
+        // and ignored when `allow_auto_discovery == false` (non-vanilla pinned to `docs/adr`).
+        for dir in [
+            "docs/architecture-decisions",
+            "docs/architecture/decisions",
+            "docs/decision_records",
+            "adr",
+        ] {
+            let ws = fresh_tmp("auto8");
+            fs::create_dir_all(ws.join(dir)).unwrap();
+            let canon = canonicalize_workspace_root_nofollow(&ws).unwrap();
+            assert!(
+                resolve_adr_dir_nofollow(&canon, None, false, euid)
+                    .unwrap()
+                    .is_none(),
+                "non-vanilla must ignore {dir}"
+            );
+            let found = resolve_adr_dir_nofollow(&canon, None, true, euid)
+                .unwrap()
+                .expect("vanilla auto-discovery should find dir");
+            assert_eq!(found.rel_dir, dir);
+            assert!(!found.is_canonical_docs_adr);
+            let _ = fs::remove_dir_all(&ws);
+        }
+
+        // Original entries keep strict precedence over appended entries, and `adr` is last.
+        let ws = fresh_tmp("precedence");
+        fs::create_dir_all(ws.join("adr")).unwrap();
+        fs::create_dir_all(ws.join("docs/decision_records")).unwrap();
+        let canon = canonicalize_workspace_root_nofollow(&ws).unwrap();
+        assert_eq!(
+            resolve_adr_dir_nofollow(&canon, None, true, euid)
+                .unwrap()
+                .unwrap()
+                .rel_dir,
+            "docs/decision_records"
+        );
+        fs::create_dir_all(ws.join("docs/architecture-decisions")).unwrap();
+        assert_eq!(
+            resolve_adr_dir_nofollow(&canon, None, true, euid)
+                .unwrap()
+                .unwrap()
+                .rel_dir,
+            "docs/architecture-decisions"
+        );
+        fs::create_dir_all(ws.join("docs/decisions")).unwrap();
+        assert_eq!(
+            resolve_adr_dir_nofollow(&canon, None, true, euid)
+                .unwrap()
+                .unwrap()
+                .rel_dir,
+            "docs/decisions"
+        );
+        fs::create_dir_all(ws.join("docs/adr")).unwrap();
+        let canonical = resolve_adr_dir_nofollow(&canon, None, true, euid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(canonical.rel_dir, "docs/adr");
+        assert!(canonical.is_canonical_docs_adr);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn zero_fp_boilerplate_leaf_skips_templates_and_keeps_numbered_adrs() {
+        for skip in [
+            "README.md",
+            "readme.markdown",
+            "index.md",
+            "template.md",
+            "adr-template.md",
+            "adr_template.md",
+            "madr-template.md",
+            "madr_template.md",
+            "decision-template.md",
+            "decision_template.md",
+            "record-template.md",
+            "record_template.md",
+            "adr000-template.md",
+            "0000-template.md",
+            "000-adr-template.md",
+            "adr-0000-madr-template.md",
+            "nnnn-adr-template.markdown",
+            "xxxx-template.md",
+        ] {
+            assert!(
+                is_boilerplate_adr_leaf(Path::new(skip)),
+                "expected boilerplate skip for {skip}"
+            );
+        }
+
+        for keep in [
+            "0015-email-template.md",
+            "0042-service-template.md",
+            "0023-pr-template.md",
+            "0001-adr-template.md",
+            "0000-use-markdown-architectural-decision-records.md",
+            "decision_records.md",
+            "n0n0-template.md",
+            "adr-template.txt",
+            "adr.md",
+        ] {
+            assert!(
+                !is_boilerplate_adr_leaf(Path::new(keep)),
+                "must NOT skip real ADR or non-md file {keep}"
+            );
+        }
+
+        // Fail-closed CORTEX frontmatter guard applies to new template stems too.
+        assert!(is_skippable_non_adr_boilerplate(
+            Path::new("template.md"),
+            "---\nstatus: proposed\ndate: [YYYY-MM-DD]\n---\n# Template\n"
+        ));
+        assert!(!is_skippable_non_adr_boilerplate(
+            Path::new("template.md"),
+            "---\nuid: ADR-REAL-TEMPLATE\nepistemic_status: PROVISIONAL\n---\n# Real\n"
+        ));
+        assert!(!is_skippable_non_adr_boilerplate(
+            Path::new("adr000-template.md"),
+            "---\ntitle: Unclosed\n# Body\n"
+        ));
     }
 }

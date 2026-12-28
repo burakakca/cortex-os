@@ -75,6 +75,12 @@ fn print_health_text(report: &AdrHealthReport) {
             s.error_count,
             s.warning_count,
         );
+        if s.resolved_adr_dir.is_none() {
+            println!(
+                "  hint: no conventional ADR directory found (probed: {}); pass `--dir <PATH>` to scan a custom directory",
+                cortex_core::adr_dir_scan::ADR_AUTO_DISCOVERY_DIRS.join(", "),
+            );
+        }
     } else {
         println!(
             "cortex adr health: {status_label} (files={}, active_sealed={}, provisional={}, retired={}, enforced_in_ci={}, advisory_enforced={}, errors={}, warnings={}, db={}, scip={})",

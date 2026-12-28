@@ -480,3 +480,88 @@ fn review_regression_m2_h6_status_drift_mixed_targets_and_markdown_quarantine() 
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].rel_path, "docs/adr/0010-core.markdown");
 }
+
+#[test]
+fn vanilla_amendment_templates_annotated_dates_and_compound_status_drift_parity() {
+    let tmp = TempDir::new("vanilla-amendment-parity");
+    let ws = tmp.path();
+    fs::create_dir_all(ws.join("docs/architecture-decisions")).unwrap();
+
+    // Templates are skipped (no false broken-link or invalid-date warnings), while real numbered
+    // template-topic ADRs stay audited.
+    fs::write(
+        ws.join("docs/architecture-decisions/template.md"),
+        "---\ndate: [YYYY-MM-DD when last updated] <!-- optional -->\n---\n# Template\nSee [ex](0005-example.md).\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("docs/architecture-decisions/adr000-template.md"),
+        "# ADR Template\nSee [dead](missing.md).\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("docs/architecture-decisions/0015-email-template.md"),
+        "# 15. Email Template\n\nDate: 2026-11-12, revised 2026-11-25 for formatting\n\n## Status\n\nAccepted\n",
+    )
+    .unwrap();
+    // `partially superseded by ADR-0084` resolves cleanly against `0084-zotero.md`.
+    fs::write(
+        ws.join("docs/architecture-decisions/0068-old-zotero.md"),
+        "---\nstatus: partially superseded by ADR-0084\n---\n# Old Zotero\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("docs/architecture-decisions/0084-new-zotero.md"),
+        "---\nstatus: accepted\ndate: 2026-05-01\n---\n# New Zotero\n",
+    )
+    .unwrap();
+    // Compound `accepted; supersedes ADR-0045` catches status drift when `0045` is still active.
+    fs::write(
+        ws.join("docs/architecture-decisions/0045-old-cli.md"),
+        "---\nstatus: accepted\n---\n# Old CLI\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("docs/architecture-decisions/0057-new-cli.md"),
+        "---\nstatus: \"accepted; supersedes ADR-0045\"\n---\n# New CLI\n",
+    )
+    .unwrap();
+
+    let rep = evaluate_adr_health(&make_cfg(ws, true, None, "cloud_llm")).unwrap();
+    assert!(rep.ok);
+    assert_eq!(
+        rep.summary.resolved_adr_dir.as_deref(),
+        Some("docs/architecture-decisions")
+    );
+    assert_eq!(rep.summary.vanilla_adrs, 5, "{:?}", rep.findings);
+    assert_eq!(rep.summary.superseded_or_deprecated_adrs, 1);
+    assert!(
+        !rep.findings
+            .iter()
+            .any(|f| f.code == CODE_ADR_VANILLA_INVALID_DATE),
+        "annotated ISO date and skipped templates must not emit invalid date: {:?}",
+        rep.findings
+    );
+    assert!(
+        !rep.findings
+            .iter()
+            .any(|f| f.code == CODE_ADR_VANILLA_BROKEN_RELATIVE_LINK),
+        "skipped templates must not emit broken link: {:?}",
+        rep.findings
+    );
+    assert!(
+        !rep.findings
+            .iter()
+            .any(|f| f.code == CODE_ADR_VANILLA_STATUS_DRIFT && f.message.contains("ADR-0084")),
+        "partially superseded by ADR-0084 must resolve cleanly: {:?}",
+        rep.findings
+    );
+    assert!(
+        rep.findings.iter().any(|f| {
+            f.code == CODE_ADR_VANILLA_STATUS_DRIFT
+                && f.path.as_deref() == Some("docs/architecture-decisions/0045-old-cli.md")
+        }),
+        "compound `accepted; supersedes ADR-0045` must flag active target 0045: {:?}",
+        rep.findings
+    );
+}
