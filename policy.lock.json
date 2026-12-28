@@ -49,7 +49,7 @@
     "repo-dogfood-adrs.yml": "9fafd21d1b102dddf216999507422a1ded5cd49ea37ddd92b3ddd0e8c26e9706"
   },
   "packs_blake3": {
-    "rust-governance-kernel.pack": "43c4d39d97855ccf2681dfa9c36f6e7f3fd3a4354c44f0da91052334cfd4f262"
+    "rust-governance-kernel.pack": "d0f6c2607eb7030f740d738b14aa65850f219774fb6c4d350a9a1f5bec5369df"
   },
-  "lock_blake3": "361cee0d6a117814bc897d3700771c533bd2c7f051f823db2b79424bc4bc8aef"
+  "lock_blake3": "2e00fc6cf1c940f5147147f7c007f1c3912b93dca56683337d4f978a7e49c672"
 }

@@ -1,9 +1,9 @@
 {
   "schema_version": "3.3.0",
   "pack_id": "rust-governance-kernel",
-  "version": "3.3.0",
-  "title": "Rust Governance Kernel, Fail-Closed Isolation & N-1 Compatibility Cartridge",
-  "description": "3-Hop adversarial critic for cortex-os path/symlink isolation, human-only epistemic authority, fail-closed cloud_llm egress, zero-unsafe runtime tiers, and N-1 lockfile/schema compatibility.",
+  "version": "3.4.0",
+  "title": "Rust Governance Kernel, Fail-Closed Isolation & Ergonomic Guardrails Cartridge",
+  "description": "3-Hop adversarial critic for cortex-os hard security boundaries, human-only epistemic authority, fail-closed cloud_llm egress, zero-unsafe fast paths, N-1 schema/lockfile compatibility, and zero-false-positive developer ergonomics.",
   "priority": 100,
   "domain_tags": [
     "governance",
@@ -16,14 +16,17 @@
     "zero-unsafe",
     "harness-guards",
     "scip-sandbox",
-    "upgrade-manifest",
-    "stateless-ci"
+    "stateless-ci",
+    "shell-heuristics",
+    "false-positives",
+    "developer-ergonomics"
   ],
   "guardian_domains": [
     "Fail-Closed Path Isolation, Symlink Safety & Harness Guardrails",
     "Human-Only Epistemic Authority, Cryptography & Policy Ratchet",
     "Zero-Leakage Cloud Egress, Sensitivity Filtering & Secret Containment",
-    "Unsafe FFI Boundary, Deterministic Runtime Tiers & N-1 Schema Compatibility"
+    "Unsafe FFI Boundary, Deterministic Runtime Tiers & N-1 Schema Compatibility",
+    "Developer Ergonomics, Zero False Positives & Proportionate Threat Modeling"
   ],
   "path_globs": [
     "**/crates/cortex-core/**",
@@ -44,21 +47,24 @@
     "insert_node_attested",
     "init_policy",
     "open_local_cli_engine",
-    "plan_upgrade"
+    "detect_forbidden_governance_shell_bypass",
+    "snapshot_working_tree_tier1_scan"
   ],
   "axiom_refs": [
     "AX-001",
     "AX-002",
     "AX-003",
     "AX-004",
-    "AX-005"
+    "AX-005",
+    "AX-006"
   ],
   "blind_spots": [
-    "Verify symlink ancestor chains, O_NOFOLLOW | O_NONBLOCK opens, fstat/UID checks, and parameterized SQL fail closed on error.",
+    "Verify protected path-tier enforcement, privileged O_NOFOLLOW | O_NONBLOCK symlink rejection, parameterized SQL, and IPC boundaries fail closed on parse or I/O errors without degrading routine workspace reads.",
     "Verify agents/subagents cannot self-approve PROVISIONAL promotions, sealed ADRs, policy lockfiles, or access grants without /dev/tty or SSHSIG.",
-    "Verify cloud_llm remains fail-closed default and local_only memory, SCIP symbols, transcripts, and audit fields never leak.",
-    "Verify zero unsafe outside crates/cortex-sys, CommandInitPolicy zero-DB/zero-model tiers, bounded I/O/queues, and Structural Rust Modularity v2 (clippy::cognitive_complexity <= 35, <= 750/1,200 non-test file LOC, <= 100/150 prod fn LOC ratchet).",
-    "Verify N-1 compatibility across SQLite migrations, policy.lock.json v1.1/v1.2/v1.3 digests, managed.lock.json, and archived template hashes."
+    "Verify cloud_llm remains fail-closed default, local_only memory/SCIP symbols/transcripts/audit fields never leak, and host secrets remain denied unless explicitly approved via human /dev/tty break-glass.",
+    "Verify #![forbid(unsafe_code)] outside crates/cortex-sys, CommandInitPolicy zero-database and zero-model fast paths, and bounded I/O, queues, and token budgets.",
+    "Verify rule-of-three justification before generic abstractions and N-1 compatibility across SQLite migrations and policy.lock.json v1.1/v1.2/v1.3 digests.",
+    "Verify zero false positives on routine developer workflows and low-friction ergonomics: enforce hard invariants at unforgeable boundaries (/dev/tty, SSHSIG, CI, OS sandboxes) rather than brittle shell heuristics or same-user threat-model theater."
   ],
   "hop_templates": [],
   "critic_rules": [
@@ -84,6 +90,7 @@
         "path_policy",
         "protected_target",
         "pre_tool_use",
+        "pretooluse",
         "tier1"
       ],
       "match_symbols": [
@@ -96,7 +103,7 @@
       "hop_1_trigger": "Privileged loader or harness guard opens a workspace, grant, or policy path without full ancestor symlink verification, O_NOFOLLOW | O_NONBLOCK, or explicit HarnessId routing.",
       "hop_2_propagation": "Symlink swap, unnormalized path casing, or harness-less payload dispatch bypasses Tier-1A/1B/2B path classification or redirects descriptor I/O to host secrets.",
       "hop_3_blast_radius": "Agent modifies protected governance kernels, disables hooks/policy locks, or reads host credentials outside grantable boundaries.",
-      "falsifiable_if": "Every privileged I/O path enforces ancestor symlink_metadata checks, O_NOFOLLOW | O_NONBLOCK with fstat/UID validation, and harness-scoped PreToolUse evaluation.",
+      "falsifiable_if": "Every privileged I/O path enforces protected path-tier classification, ancestor symlink_metadata checks, O_NOFOLLOW | O_NONBLOCK opens, and harness-scoped PreToolUse evaluation without degrading routine workspace reads.",
       "confidence": 0.94,
       "axiom_refs": [
         "AX-001"
@@ -215,7 +222,7 @@
       "hop_1_trigger": "Code outside crates/cortex-sys introduces unsafe/mmap/process-global env mutation, opens SQLite or neural weights in a StatelessZeroDb hook, or reads unbounded blobs.",
       "hop_2_propagation": "Data races, SIGBUS crashes, heavy cold-start model loads inside 5s harness hooks, or > 120 MB RSS spikes stall developer workflows and CI runners.",
       "hop_3_blast_radius": "Memory corruption, silent Step-1 hook timeouts, or OOM termination of stateless CI gates and daemon workers.",
-      "falsifiable_if": "crates/cortex-{core,admin,cli} enforce #![forbid(unsafe_code)], CommandInitPolicy zero-DB/zero-model tiers pass DOC-12/ci-check tests, and I/O/queues stay strictly bounded.",
+      "falsifiable_if": "crates/cortex-{core,admin,cli} enforce #![forbid(unsafe_code)], CommandInitPolicy zero-database and zero-model tiers pass init-tier and ci-check tests, and I/O/queues stay strictly bounded.",
       "confidence": 0.91,
       "axiom_refs": [
         "AX-004"
@@ -223,40 +230,73 @@
     },
     {
       "id": "RGK-005",
-      "title": "N-1 Lockfile, SQLite Schema, or Managed-Manifest Compatibility Regression",
+      "title": "N-1 Lockfile or SQLite Schema Compatibility Regression",
       "severity": "high",
       "match_path_globs": [
         "**/crates/cortex-core/src/policy_ratchet/**",
         "**/crates/cortex-core/src/schema.rs",
-        "**/crates/cortex-core/src/db/migrations.rs",
-        "**/crates/cortex-cli/src/upgrade/**",
-        "**/crates/cortex-cli/assets/historical_template_hashes.json"
+        "**/crates/cortex-core/src/db/migrations.rs"
       ],
       "match_keywords": [
         "schema_version",
-        "managed_lock",
-        "historical_template_hashes",
         "policy_lock",
         "migration",
         "smuggle_keys",
-        "backward"
+        "backward",
+        "sqlite"
       ],
       "match_symbols": [
         "verify_policy_lock_str_canonical",
         "verify_policy_lock_for_upgrade",
-        "apply_pending_migrations",
-        "plan_upgrade",
-        "resolve_merge_verified"
+        "apply_pending_migrations"
       ],
-      "hop_1_trigger": "Schema or template evolution alters frozen v1.1/v1.2 canonical lock payloads, edits embedded templates without archiving prior hashes, or adds non-additive SQLite DDL.",
-      "hop_2_propagation": "Existing N-1 workspaces fail policy.lock.json verification with false POLICY_TAMPER_DETECTED or fail non-destructive cortex upgrade adoption.",
-      "hop_3_blast_radius": "Upgrade lockout across existing repositories and broken rollback safety for rolling binary deployments.",
-      "falsifiable_if": "Frozen v1.1/v1.2 canonical hash views stay byte-identical, prior template hashes are archived in historical_template_hashes.json, and SQLite migrations remain additive.",
+      "hop_1_trigger": "Schema or lockfile evolution alters frozen v1.1/v1.2 canonical policy.lock.json payloads or adds non-additive SQLite DDL.",
+      "hop_2_propagation": "Existing N-1 workspaces fail policy.lock.json verification with false POLICY_TAMPER_DETECTED or fail non-destructive SQLite schema upgrades.",
+      "hop_3_blast_radius": "Workspace lockout across existing repositories and broken rollback safety for rolling binary deployments.",
+      "falsifiable_if": "Frozen v1.1/v1.2 canonical hash views stay byte-identical and SQLite migrations remain strictly additive.",
       "confidence": 0.88,
       "axiom_refs": [
         "AX-005"
       ]
+    },
+    {
+      "id": "RGK-006",
+      "title": "Brittle Shell Heuristics, Routine-Workflow False Positives, or Disproportionate Same-User Defense",
+      "severity": "high",
+      "match_path_globs": [
+        "**/crates/cortex-cli/src/harnesses/guard_*.rs",
+        "**/crates/cortex-cli/src/harnesses/path_policy*.rs",
+        "**/crates/cortex-cli/src/harnesses/patch_shell_scan/**",
+        "**/crates/cortex-cli/src/harnesses/stop_*.rs",
+        "**/crates/cortex-cli/src/commands/hooks*.rs"
+      ],
+      "match_keywords": [
+        "shell_scan",
+        "heuristics",
+        "false_positive",
+        "false-positive",
+        "false positive",
+        "pre_tool_use",
+        "pretooluse",
+        "inline_script",
+        "same_uid",
+        "deobfuscate"
+      ],
+      "match_symbols": [
+        "evaluate_pre_tool_use_for_harness",
+        "detect_forbidden_governance_shell_bypass",
+        "scan_host_inline_script_governance",
+        "snapshot_working_tree_tier1_scan"
+      ],
+      "hop_1_trigger": "PreToolUse, Stop, or shell-scanner guard adds broad substring/regex heuristics, inspects quoted prose or routine read-only commands as attacks, or adds friction defending against an unrealistic same-UID host attacker.",
+      "hop_2_propagation": "Routine developer inspection commands, benign test invocations, or normal workspace reads hit false POLICY_TAMPER_DETECTED denials while true enforcement already lives at unforgeable /dev/tty, SSHSIG, CI, or OS-sandbox boundaries.",
+      "hop_3_blast_radius": "High developer friction, degraded agent productivity, and brittle heuristic maintenance debt without meaningful reduction in real threat risk.",
+      "falsifiable_if": "Hard security invariants are enforced at unforgeable boundaries (/dev/tty, SSHSIG, CI, OS sandboxes), shell guards remain narrow accidental-leak/tamper checks, and routine workspace reads produce zero false positives.",
+      "confidence": 0.89,
+      "axiom_refs": [
+        "AX-006"
+      ]
     }
   ],
-  "blake3": "74af771323a106331e196ab79f98739b599ac781f5f7f9e632500a77ac61e199"
+  "blake3": "094a3a74e1eec68d6ebb77f85dce716898a19a52506621f65ac4e78aff2d6aaf"
 }
