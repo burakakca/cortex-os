@@ -1,0 +1,10 @@
+{
+  "name": "ts-payments-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Minimal TypeScript payments API showcasing CORTEX-OS executable ADRs, AST CI rules, and static ADR portals.",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}

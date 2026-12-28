@@ -1,0 +1,13 @@
+id: "NO-FLOAT-FOR-MONEY"
+language: "TypeScript"
+severity: "error"
+sensitivity: public
+epistemic_status: HUMAN_VERIFIED
+enforces: ["ADR-0001"]
+message: "ADR-0001 violation: Represent money as integer minor units (cents), never parseFloat or floating-point parsing."
+files:
+  - "src/**/*.ts"
+rule:
+  any:
+    - pattern: "parseFloat($$$ARGS)"
+    - pattern: "Number.parseFloat($$$ARGS)"

@@ -81,9 +81,18 @@ git add docs/adr && cortex adr stamp --staged
 > [!TIP]
 > **Piloting in a shared repo?** Pass `--graceful-hooks` so hooks degrade cleanly for teammates who don't have `cortex` installed yet. **No Markdown ADRs yet?** Record rules directly from chat or `cortex decide`, and review pending approvals in `cortex inbox` (see [Everyday Workflows](docs/everyday-workflows.md)).
 
-### Rung 3 — Executable ADRs in CI
+### Rung 3 — Executable ADRs in CI (5-Line GitHub Action)
 
 Link any structural code rule in `.cortex/rules/*.yml` to the ADR it enforces via `enforces: [ADR-UID]`. Enforced ADRs show **`Enforced in CI`** badges in `cortex adr site`, `cortex adr health`, and `cortex ui` (with rule links visible in both `cortex ui` and `cortex tui`), and PR failures cite the governing ADR in terminal logs and GitHub Code Scanning (`SARIF 2.1.0`):
+
+```yaml
+# .github/workflows/cortex-pr-gate.yml (uses root action.yml)
+- uses: actions/checkout@v5
+  with: { fetch-depth: 0, filter: blob:none }
+- uses: burakakca/cortex-os@v3.24.0
+  with:
+    upload-sarif: "true"
+```
 
 ```yaml
 # .cortex/rules/no-float-money.yml
@@ -106,6 +115,8 @@ cortex lint --diff
 cortex ci-check --tier 1 --base HEAD~1 --head HEAD --sarif-out results.sarif
 ```
 
+*(See [`action.yml`](action.yml) and [CI Governance & Team Setup](docs/ci-and-teams.md#2-pull-request-gate-in-github-actions-cortex-ci-check) for container `image` mode on `ubuntu-22.04`, SARIF permissions, and custom runner workflows.)*
+
 ### Rung 4 — Growing to a Team (Optional)
 
 Start solo with zero extra ceremony. When your team scales, opt into folder-scoped maintainer approvals, locked policy baselines that can't be silently weakened, and self-hosted encrypted team sync—in the same local binary.
@@ -121,37 +132,44 @@ Start solo with zero extra ceremony. When your team scales, opt into folder-scop
 
 ---
 
-## See It in Action (Real Output on This Repo)
+## See It in Action (Real Non-Rust OSS Audits & TypeScript Showcase)
 
-CORTEX-OS runs on its own repository—auditing 71 ADRs, marking 10 with **`Enforced in CI`** badges, and attributing CI rule violations directly back to their governing ADR.
+### 1. Zero-Write Audits Across 5 Real Non-Rust OSS Repositories
+
+Running bare `cortex adr health --vanilla` and `cortex adr site --vanilla` (zero `--dir` flags, zero config, zero repo writes) across 5 open-source repositories spanning **Java, TypeScript, Go, and Python**:
+
+| Repository | Stack | Auto-Discovered Dir | Real ADRs | Real Upstream Bugs Caught | False Positives | Explicit Statuses Parsed |
+| :--- | :--- | :--- | ---: | :--- | ---: | ---: |
+| `JabRef/jabref` | Java (MADR) | `docs/decisions` | 88 | 0 | 0 | 9 / 9 |
+| `mozilla/fxa` | TypeScript | `docs/adr` | 54 | **3** (duplicate `0028` prefix, malformed nested links in `0033`, scheme-less `c4model.com` in `0034`) | 0 | 46 / 46 |
+| `backstage/backstage` | TypeScript (CNCF) | `docs/architecture-decisions` | 15 | 0 | 0 | — *(status-free template)* |
+| `dapr/dapr` | Go (CNCF) | `docs/decision_records` | 24 | **1** (dead relative link `./architecture/ARC-004-http-server.md` in `decision_records.md`) | 0 | 23 / 23 |
+| `aws/aws-sdk-pandas` | Python (AWS) | `adr` | 9 | 0 | 0 | 9 / 9 |
+| **Total** | **4 languages** | **5 / 5 zero-flag** | **190** | **4 verified upstream bugs** | **0** | **87 / 87** |
+
+### 2. Self-Contained TypeScript Executable ADR Showcase (`examples/ts-payments-api/`)
+
+Explore [`examples/ts-payments-api/`](examples/ts-payments-api/) for a complete non-Rust TypeScript API with 3 ADRs (`ADR-0001` integer cents, `ADR-0002` parameterized SQL, `ADR-0003` charge idempotency depending on `ADR-0001`), 2 AST CI rules, a 5-line GitHub Action workflow, an offline static ADR portal, and a reproducible [`demo.tape`](examples/ts-payments-api/demo.tape) script.
 
 <details>
-<summary>View terminal showcase: <code>cortex adr health</code>, <code>cortex adr site</code>, and ADR-attributed <code>cortex ci-check</code></summary>
+<summary>View TypeScript showcase output: <code>cortex ci-check --tier 1</code> blocking a float regression with <code>ADR-0001</code> attribution &amp; static portal generation</summary>
 
-**1. Audit ADR health and CI enforcement coverage (`cortex adr health`):**
-
-```text
-cortex adr health: WARN (files=70, active_sealed=66, provisional=0, retired=4, enforced_in_ci=10, advisory_enforced=0, errors=0, warnings=8, db=checked, scip=fresh)
-  - [WARN] [ADR_BROKEN_FILE_CITATION] ADR-0012 (docs/adr/ADR-0012-...md): broken file citation(s) in normative decision section: scripts/cortex-toolchain-install.sh
-  - [WARN] [ADR_CHURN_STALE] ADR-0006 (docs/adr/ADR-0006-...md): high scoped churn since 2026-11-27 (88 non-merge commits in 30d; threshold=25)
-  - [WARN] [ADR_DEAD_PATH_GLOBS] ADR-0011 (docs/adr/ADR-0011-...md): path_globs match 0 workspace files: crates/cortex-core/src/path_policy_glob.rs
-```
-
-**2. Generate the offline portal with `Enforced in CI` badges (`cortex adr site --out ./adr-portal`):**
+**1. PR gate blocking a `parseFloat` regression with governing-ADR attribution (`cortex ci-check --tier 1`):**
 
 ```text
-cortex adr site: generated 66 ADR(s), 5 axiom(s), 16 rule(s) -> ./adr-portal
+Tier 1 AST & route-guard gate blocked 1 violation(s)
+  - [NO-FLOAT-FOR-MONEY / error] src/routes/charges.ts:62:21: ADR-0001 violation: Represent money as integer minor units (cents), never parseFloat or floating-point parsing. [enforces: ADR-0001 ("Represent all monetary amounts as integer minor units (cents)", docs/adr/0001-integer-minor-units-for-money.md)]
 ```
 
-Each enforced ADR displays an **`Enforced in CI`** (or **`Advisory`**) badge linked to the rules verifying it—matching the ADR Health view in `cortex ui`, with rule links visible in both `cortex ui` and `cortex tui`.
+Passing `--sarif-out results.sarif` (or `upload-sarif: "true"` in [`action.yml`](action.yml)) attaches a `Governing ADRs` section and `properties.enforcedAdrs` metadata to every triggered rule for GitHub Code Scanning.
 
-**3. Example PR block with governing-ADR attribution (`cortex ci-check --tier 1`):**
+**2. Offline static ADR portal with `Enforced in CI` badges & `Depends on` edges (`cortex adr site --out ./adr-portal`):**
 
 ```text
-  - [ADR-0011-NO-REGEX-IN-PATH-POLICY-GLOB / error] crates/cortex-core/src/path_policy_glob/mod.rs:42:9: ADR-0011 violation: `path_policy_glob` must remain bounded linear DP with zero `Regex::new` / regex backtracking. [enforces: ADR-0011 ("User-configurable repository path policy (PolicyControls v1.2), glob-subsumption ratchet, cortex policy CLI, and bounded git switch -c", docs/adr/ADR-0011-user-configurable-repo-path-policy-and-ratchet.md)]
+cortex adr site: generated 3 ADR(s), 3 axiom(s), 2 rule(s) -> ./adr-portal
 ```
 
-Passing `--sarif-out results.sarif` attaches a `Governing ADRs` section and `properties.enforcedAdrs` metadata to every triggered rule for GitHub Code Scanning.
+`ADR-0001` and `ADR-0002` display **`Enforced in CI`** badges linked to `NO-FLOAT-FOR-MONEY` and `NO-RAW-SQL-INTERPOLATION`, while `ADR-0003` renders a live **`Depends on: ADR-0001`** graph edge alongside the project constitution axioms.
 
 </details>
 

@@ -1,0 +1,299 @@
+name: "CORTEX-OS PR Gate"
+description: "Run stateless Tier 1/Tier 2 AST & governing-ADR pull request checks with optional SARIF upload."
+author: "CORTEX-OS"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  version:
+    description: >-
+      Prebuilt release version to install via the bundled SHA-256-verified installer
+      (e.g. "v3.24.0" or "latest"). Supports ubuntu-24.04 (glibc >= 2.39) and macOS runners;
+      pass `image` on ubuntu-22.04 or for isolated container execution.
+    required: false
+    default: "v3.24.0"
+  image:
+    description: >-
+      Optional digest-pinned cortex-ci container image (<repo>@sha256:<64-hex>, e.g.
+      ghcr.io/burakakca/cortex-ci:v3.24.0-musl@sha256:...). Runs with --network=none,
+      --read-only, --cap-drop=ALL, --security-opt=no-new-privileges:true, and --memory=192m.
+    required: false
+    default: ""
+  tier:
+    description: "Verification tier to run ('1' or '2')."
+    required: false
+    default: "1"
+  base:
+    description: "Optional base commit SHA/ref override (auto-resolved from PR merge-base or push before SHA)."
+    required: false
+    default: ""
+  head:
+    description: "Optional head commit SHA/ref override (auto-resolved from PR head or github.sha)."
+    required: false
+    default: ""
+  sarif-out:
+    description: "Relative output path for the SARIF 2.1.0 report."
+    required: false
+    default: "cortex-results.sarif"
+  upload-sarif:
+    description: "Upload SARIF results to GitHub Code Scanning (requires `permissions: security-events: write`)."
+    required: false
+    default: "false"
+  sarif-category:
+    description: "Optional category label for GitHub Code Scanning SARIF uploads."
+    required: false
+    default: "cortex-ci-check"
+  policy-approved:
+    description: "Pass --policy-approved for maintainer-approved protected governance edits."
+    required: false
+    default: "false"
+  suppression-approved:
+    description: "Pass --suppression-approved for maintainer-approved inline suppression edits."
+    required: false
+    default: "false"
+  add-to-path:
+    description: "Append the installed cortex binary directory to GITHUB_PATH in binary mode."
+    required: false
+    default: "true"
+  working-directory:
+    description: "Repository directory to inspect (relative to workspace root)."
+    required: false
+    default: "."
+
+outputs:
+  base-sha:
+    description: "Resolved merge-base commit SHA."
+    value: ${{ steps.resolve_git.outputs.base_sha }}
+  head-sha:
+    description: "Resolved head commit SHA."
+    value: ${{ steps.resolve_git.outputs.head_sha }}
+  sarif-file:
+    description: "Generated SARIF file path when produced."
+    value: ${{ steps.run_check.outputs.sarif_file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve Git endpoints and verify non-shallow history
+      id: resolve_git
+      shell: bash
+      env:
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_HEAD: ${{ inputs.head }}
+        EVENT_NAME: ${{ github.event_name }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        EVENT_BEFORE: ${{ github.event.before }}
+        GITHUB_SHA_VAL: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+        case "${INPUT_WORKING_DIRECTORY}" in
+          /*|*../*|..|*/..)
+            echo "::error::working-directory must be a clean relative path inside the workspace: '${INPUT_WORKING_DIRECTORY}'" >&2
+            exit 64
+            ;;
+        esac
+        cd "${INPUT_WORKING_DIRECTORY}"
+
+        GIT_DIR="$(git rev-parse --git-dir)"
+        if [ -f "${GIT_DIR}/shallow" ]; then
+          echo "::error::CORTEX_ERR_SHALLOW_REPO: shallow clone detected; set \`fetch-depth: 0\` in actions/checkout so merge-base and renames can be verified." >&2
+          exit 64
+        fi
+
+        if [ -n "${INPUT_HEAD}" ]; then
+          HEAD_SHA="$(git rev-parse --verify "${INPUT_HEAD}^{commit}")"
+        elif [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_HEAD_SHA}" ]; then
+          HEAD_SHA="$(git rev-parse --verify HEAD^2 2>/dev/null || git rev-parse --verify "${PR_HEAD_SHA}^{commit}")"
+        else
+          HEAD_SHA="$(git rev-parse --verify "${GITHUB_SHA_VAL:-HEAD}^{commit}")"
+        fi
+
+        if [ -n "${INPUT_BASE}" ]; then
+          BASE_SHA="$(git rev-parse --verify "${INPUT_BASE}^{commit}")"
+        elif [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ]; then
+          BASE_SHA="$(git merge-base "${PR_BASE_SHA}" "${HEAD_SHA}")"
+        else
+          BASE_SHA="${EVENT_BEFORE}"
+          if [ -z "${BASE_SHA}" ] || [ "${BASE_SHA}" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE_SHA="$(git rev-parse "${HEAD_SHA}^1" 2>/dev/null || echo "${HEAD_SHA}")"
+          fi
+        fi
+
+        echo "base_sha=${BASE_SHA}" >> "${GITHUB_OUTPUT}"
+        echo "head_sha=${HEAD_SHA}" >> "${GITHUB_OUTPUT}"
+
+    - name: Install verified cortex binary (binary mode)
+      id: install_bin
+      if: inputs.image == ''
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_ADD_TO_PATH: ${{ inputs.add-to-path }}
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        INSTALL_DIR="${RUNNER_TEMP_DIR}/cortex-bin"
+        mkdir -p "${INSTALL_DIR}"
+
+        INSTALL_ARGS=(--install-dir "${INSTALL_DIR}")
+        if [ -n "${INPUT_VERSION}" ] && [ "${INPUT_VERSION}" != "latest" ]; then
+          INSTALL_ARGS+=(--version "${INPUT_VERSION}")
+        fi
+
+        sh "${ACTION_PATH}/scripts/install.sh" "${INSTALL_ARGS[@]}"
+
+        CORTEX_BIN="${INSTALL_DIR}/cortex"
+        if [ ! -x "${CORTEX_BIN}" ]; then
+          echo "::error::installed cortex binary missing or not executable at ${CORTEX_BIN}" >&2
+          exit 1
+        fi
+
+        if [ "${INPUT_ADD_TO_PATH}" = "true" ]; then
+          echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
+        fi
+        echo "cortex_bin=${CORTEX_BIN}" >> "${GITHUB_OUTPUT}"
+
+    - name: Run cortex ci-check
+      id: run_check
+      shell: bash
+      env:
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_IMAGE: ${{ inputs.image }}
+        INPUT_TIER: ${{ inputs.tier }}
+        INPUT_SARIF_OUT: ${{ inputs.sarif-out }}
+        INPUT_POLICY_APPROVED: ${{ inputs.policy-approved }}
+        INPUT_SUPPRESSION_APPROVED: ${{ inputs.suppression-approved }}
+        BASE_SHA: ${{ steps.resolve_git.outputs.base_sha }}
+        HEAD_SHA: ${{ steps.resolve_git.outputs.head_sha }}
+        CORTEX_BIN: ${{ steps.install_bin.outputs.cortex_bin }}
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        case "${INPUT_WORKING_DIRECTORY}" in
+          /*|*../*|..|*/..)
+            echo "::error::working-directory must be a clean relative path inside the workspace: '${INPUT_WORKING_DIRECTORY}'" >&2
+            exit 64
+            ;;
+        esac
+        cd "${INPUT_WORKING_DIRECTORY}"
+
+        case "${INPUT_TIER}" in
+          1|2) ;;
+          *)
+            echo "::error::invalid tier '${INPUT_TIER}' (expected '1' or '2')" >&2
+            exit 64
+            ;;
+        esac
+
+        if [ -n "${INPUT_SARIF_OUT}" ]; then
+          case "${INPUT_SARIF_OUT}" in
+            /*|*../*|..|*/..)
+              echo "::error::sarif-out must be a clean relative path inside the workspace: '${INPUT_SARIF_OUT}'" >&2
+              exit 64
+              ;;
+          esac
+        fi
+
+        EXTRA_FLAGS=()
+        if [ "${INPUT_POLICY_APPROVED}" = "true" ]; then
+          EXTRA_FLAGS+=(--policy-approved)
+        fi
+        if [ "${INPUT_SUPPRESSION_APPROVED}" = "true" ]; then
+          EXTRA_FLAGS+=(--suppression-approved)
+        fi
+
+        RC=0
+        if [ -n "${INPUT_IMAGE}" ]; then
+          if ! printf '%s' "${INPUT_IMAGE}" | grep -Eq '^[^[:space:]@]+@sha256:[0-9a-f]{64}$'; then
+            echo "::error::CHECKSUM_MISMATCH: image must be pinned to an immutable @sha256:<64-hex> digest" >&2
+            exit 74
+          fi
+
+          OUT_HOST_DIR="${RUNNER_TEMP_DIR}/cortex-out"
+          rm -rf "${OUT_HOST_DIR}"
+          mkdir -p "${OUT_HOST_DIR}"
+
+          SARIF_FLAGS=()
+          if [ -n "${INPUT_SARIF_OUT}" ]; then
+            SARIF_FLAGS=(--sarif-out /out/cortex.sarif)
+          fi
+
+          REPO_ROOT="$(git rev-parse --show-toplevel)"
+          REL_PREFIX="$(git rev-parse --show-prefix)"
+          CONTAINER_WORKDIR="/workspace"
+          if [ -n "${REL_PREFIX}" ]; then
+            CONTAINER_WORKDIR="/workspace/${REL_PREFIX%/}"
+          fi
+
+          docker run --rm \
+            --network=none \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --user "$(id -u):$(id -g)" \
+            --memory=192m \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            -v "${REPO_ROOT}:/workspace:ro" \
+            -v "${OUT_HOST_DIR}:/out:rw" \
+            -w "${CONTAINER_WORKDIR}" \
+            -e MI_PURGE_DELAY=0 \
+            "${INPUT_IMAGE}" \
+            ci-check \
+              --tier "${INPUT_TIER}" \
+              --base "${BASE_SHA}" \
+              --head "${HEAD_SHA}" \
+              --no-ignore \
+              ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
+              ${SARIF_FLAGS[@]+"${SARIF_FLAGS[@]}"} || RC=$?
+
+          if [ -n "${INPUT_SARIF_OUT}" ] && [ -f "${OUT_HOST_DIR}/cortex.sarif" ]; then
+            SARIF_DIR="$(dirname "${INPUT_SARIF_OUT}")"
+            if [ "${SARIF_DIR}" != "." ]; then
+              mkdir -p "${SARIF_DIR}"
+            fi
+            cp "${OUT_HOST_DIR}/cortex.sarif" "${INPUT_SARIF_OUT}"
+          fi
+        else
+          SARIF_FLAGS=()
+          if [ -n "${INPUT_SARIF_OUT}" ]; then
+            SARIF_DIR="$(dirname "${INPUT_SARIF_OUT}")"
+            if [ "${SARIF_DIR}" != "." ]; then
+              mkdir -p "${SARIF_DIR}"
+            fi
+            SARIF_FLAGS=(--sarif-out "${INPUT_SARIF_OUT}")
+          fi
+
+          "${CORTEX_BIN}" ci-check \
+            --tier "${INPUT_TIER}" \
+            --base "${BASE_SHA}" \
+            --head "${HEAD_SHA}" \
+            --no-ignore \
+            ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
+            ${SARIF_FLAGS[@]+"${SARIF_FLAGS[@]}"} || RC=$?
+        fi
+
+        if [ -n "${INPUT_SARIF_OUT}" ] && [ -f "${INPUT_SARIF_OUT}" ]; then
+          CLEAN_WD="${INPUT_WORKING_DIRECTORY#./}"
+          SARIF_REL="${INPUT_SARIF_OUT}"
+          if [ -n "${CLEAN_WD}" ] && [ "${CLEAN_WD}" != "." ]; then
+            SARIF_REL="${CLEAN_WD%/}/${INPUT_SARIF_OUT}"
+          fi
+          echo "sarif_file=${SARIF_REL}" >> "${GITHUB_OUTPUT}"
+          echo "sarif_exists=true" >> "${GITHUB_OUTPUT}"
+        else
+          echo "sarif_file=" >> "${GITHUB_OUTPUT}"
+          echo "sarif_exists=false" >> "${GITHUB_OUTPUT}"
+        fi
+
+        exit "${RC}"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && steps.run_check.outputs.sarif_exists == 'true'
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+      with:
+        sarif_file: ${{ steps.run_check.outputs.sarif_file }}
+        category: ${{ inputs.sarif-category }}

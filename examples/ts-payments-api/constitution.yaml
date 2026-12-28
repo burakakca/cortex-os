@@ -1,0 +1,32 @@
+version: "3.3"
+project_id: "ts-payments-api"
+identity:
+  profile: "Payments Platform Backend Team (TypeScript / PostgreSQL)"
+  primary_language: "en"
+  preserve_english_terms: true
+expertise_map:
+  mastery:
+    - domain: "TypeScript API Design & Ledger Accounting"
+      level: "SENIOR"
+  active_growth:
+    - domain: "Idempotent Distributed Payments & Webhook Processing"
+      target_level: "STAFF"
+  guardian_watch:
+    - domain: "Monetary Precision, SQL Safety & Charge Idempotency"
+      sensitivity: "STRICT"
+axioms:
+  - id: "AX-001"
+    statement: "All monetary amounts must be stored, validated, and serialized as exact integer minor units (cents) with an explicit ISO 4217 currency code; floating-point parsing or arithmetic on money is forbidden."
+    reversibility: "one_way_door"
+    weight: 0.99
+    review_horizon_days: 180
+  - id: "AX-002"
+    statement: "All database queries must use parameterized SQL bindings; string concatenation or template interpolation inside SQL query calls is forbidden."
+    reversibility: "one_way_door"
+    weight: 0.99
+    review_horizon_days: 180
+  - id: "AX-003"
+    statement: "Every charge mutation endpoint must require and persist a client-supplied idempotency key inside the same database transaction as the ledger write."
+    reversibility: "one_way_door"
+    weight: 0.97
+    review_horizon_days: 180

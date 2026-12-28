@@ -1,0 +1,137 @@
+name: Deploy Static ADR Demo Portal
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "examples/ts-payments-api/**"
+      - ".github/workflows/demo-portal.yml"
+  workflow_dispatch:
+    inputs:
+      cortex_version:
+        description: "Optional CORTEX-OS release tag to install (e.g. v3.24.0; leave empty for latest)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+
+      - name: Install verified cortex binary
+        id: install_cortex
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.cortex_version }}
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          INSTALL_DIR="${RUNNER_TEMP_DIR}/cortex-bin"
+          mkdir -p "${INSTALL_DIR}"
+
+          INSTALL_ARGS=(--install-dir "${INSTALL_DIR}")
+          if [ -n "${INPUT_VERSION}" ] && [ "${INPUT_VERSION}" != "latest" ]; then
+            INSTALL_ARGS+=(--version "${INPUT_VERSION}")
+          fi
+
+          sh scripts/install.sh "${INSTALL_ARGS[@]}"
+          CORTEX_BIN="${INSTALL_DIR}/cortex"
+          "${CORTEX_BIN}" --version
+          echo "cortex_bin=${CORTEX_BIN}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build sealed and vanilla static ADR portals
+        shell: bash
+        env:
+          CORTEX_BIN: ${{ steps.install_cortex.outputs.cortex_bin }}
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP_DIR}/demo-ws"
+          STAGE_VANILLA="${RUNNER_TEMP_DIR}/demo-ws-vanilla"
+          KEY_PATH="${RUNNER_TEMP_DIR}/demo_key"
+          SITE_DIR="${PWD}/_site"
+
+          cleanup() {
+            rm -rf "${STAGE}" "${STAGE_VANILLA}" "${KEY_PATH}" "${KEY_PATH}.pub"
+          }
+          trap cleanup EXIT
+          cleanup
+          rm -rf "${SITE_DIR}"
+
+          # 1. Stage standalone TypeScript showcase with ephemeral maintainer SSHSIG seal
+          cp -R examples/ts-payments-api "${STAGE}"
+          mkdir -p "${STAGE}/.cortex" "${STAGE}/_genesis"
+          mv "${STAGE}/rules" "${STAGE}/.cortex/rules"
+          mv "${STAGE}/constitution.yaml" "${STAGE}/_genesis/constitution.yaml"
+          rm -rf "${STAGE}/workflows"
+
+          ssh-keygen -q -t ed25519 -N "" -f "${KEY_PATH}"
+          PUBKEY="$(cat "${KEY_PATH}.pub")"
+          cat > "${STAGE}/_genesis/maintainers.toml" <<EOF
+          version = "1"
+          quorum_two_way_door = 1
+          quorum_one_way_door = 1
+
+          [[maintainers]]
+          id = "demo-maintainer"
+          role = "lead"
+          scopes = ["**"]
+          pubkey = "${PUBKEY}"
+
+          [[approval_policies]]
+          name = "default-policy"
+          min_quorum = 1
+          veto_roles = ["security"]
+          EOF
+
+          git -C "${STAGE}" init -q -b main
+          git -C "${STAGE}" config user.name "CORTEX Demo Bot"
+          git -C "${STAGE}" config user.email "demo-bot@users.noreply.github.com"
+          git -C "${STAGE}" add docs/adr _genesis/maintainers.toml
+
+          "${CORTEX_BIN}" adr stamp \
+            --workspace "${STAGE}" \
+            --staged \
+            --no-db \
+            --allow-restamp \
+            --signer demo-maintainer \
+            --sign-key "${KEY_PATH}"
+
+          "${CORTEX_BIN}" adr site --workspace "${STAGE}" --out "${SITE_DIR}"
+
+          # 2. Build zero-write unsealed vanilla portal preview at /vanilla/
+          cp -R examples/ts-payments-api "${STAGE_VANILLA}"
+          rm -rf "${STAGE_VANILLA}/rules" "${STAGE_VANILLA}/constitution.yaml" "${STAGE_VANILLA}/workflows"
+          "${CORTEX_BIN}" adr site --vanilla --workspace "${STAGE_VANILLA}" --out "${SITE_DIR}/vanilla"
+
+          touch "${SITE_DIR}/.nojekyll"
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

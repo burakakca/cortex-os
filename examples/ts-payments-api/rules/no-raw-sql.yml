@@ -1,0 +1,26 @@
+id: "NO-RAW-SQL-INTERPOLATION"
+language: "TypeScript"
+severity: "error"
+sensitivity: public
+epistemic_status: HUMAN_VERIFIED
+enforces: ["ADR-0002"]
+message: "ADR-0002 violation: Raw SQL string concatenation or template interpolation is forbidden; use bound parameters."
+files:
+  - "src/**/*.ts"
+rule:
+  any:
+    - pattern: "$DB.query($SQL)"
+    - pattern: "$DB.query($SQL, $$$PARAMS)"
+    - pattern: "$DB.execute($SQL)"
+    - pattern: "$DB.execute($SQL, $$$PARAMS)"
+constraints:
+  SQL:
+    any:
+      - pattern: "$LHS + $RHS"
+      - has:
+          pattern: "$LHS + $RHS"
+          stopBy: "end"
+      - kind: "template_substitution"
+      - has:
+          kind: "template_substitution"
+          stopBy: "end"

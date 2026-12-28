@@ -42,7 +42,38 @@ Helpful flags when rolling out to a shared repository:
 3. Blocks net-new inline suppression comments (`// ast-grep-ignore`, `// cortex-ignore`) and unauthorized edits to protected governance paths.
 4. Attributes every violation back to its governing ADR (`enforces: [ADR-UID]`) in terminal logs and **GitHub Code Scanning (`SARIF 2.1.0`)**.
 
-### Example GitHub Actions Workflow
+### Quickest Setup: 5-Line GitHub Action (`burakakca/cortex-os@v3.24.0`)
+
+Add the composite action ([`action.yml`](../action.yml)) to any repository—it installs the SHA-256-verified release binary, resolves the PR merge-base automatically, enforces `--no-ignore`, and optionally uploads `SARIF 2.1.0` to GitHub Code Scanning:
+
+```yaml
+# .github/workflows/cortex-pr-gate.yml
+name: Cortex PR Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  tier1-ast-gate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0, filter: blob:none }
+      - uses: burakakca/cortex-os@v3.24.0
+        with:
+          upload-sarif: "true"
+```
+
+> [!TIP]
+> **Running on `ubuntu-22.04` or need isolated container execution?** Binary mode targets `ubuntu-24.04` (`glibc >= 2.39`) and macOS runners. Pass a digest-pinned static musl container image via `image: ghcr.io/burakakca/cortex-ci:v3.24.0-musl@sha256:<64-hex>` to run inside `--network=none --read-only --cap-drop=ALL --memory=192m`.
+
+<details>
+<summary>Manual / custom runner workflow (explicit <code>install.sh</code> + <code>cortex ci-check</code>)</summary>
 
 ```yaml
 # .github/workflows/cortex-ci.yml
@@ -79,10 +110,12 @@ jobs:
 
       - name: Upload SARIF to GitHub Code Scanning
         if: always() && hashFiles('results.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: results.sarif
 ```
+
+</details>
 
 > [!TIP]
 > **Partial clones (`filter: blob:none`) work fast:** `cortex ci-check` fetches only the base/head blobs touched by the PR—just keep `fetch-depth: 0` (shallow clones lack merge-base history).
