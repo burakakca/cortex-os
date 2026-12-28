@@ -54,7 +54,7 @@ curl -fsSL https://raw.githubusercontent.com/burakakca/cortex-os/main/scripts/in
 
 ### Rung 1 — Zero-Write ADR Drift Check (`30 sec`, zero config)
 
-Already keep standard Markdown Architecture Decision Records (Nygard or MADR format in `docs/decisions/`, `doc/adr/`, `doc/architecture/decisions/`, or `docs/adr/`)? Audit them immediately with **zero repo writes and zero database setup**:
+Already keep standard Markdown Architecture Decision Records (Nygard or MADR format in `docs/adr/`, `docs/decisions/`, `doc/adr/`, `doc/architecture/decisions/`, `docs/architecture-decisions/`, `docs/architecture/decisions/`, `docs/decision_records/`, or `adr/`)? Audit them immediately with **zero repo writes and zero database setup**:
 
 ```bash
 # Find broken file references, dead path globs, broken links, duplicate numbers, and status drift

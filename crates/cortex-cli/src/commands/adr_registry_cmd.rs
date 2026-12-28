@@ -628,8 +628,10 @@ fn collect_adr_lint_targets(
             .ok_or_else(|| {
                 AdrRegistryError::NotFound(match dir {
                     Some(ref d) => format!("ADR lint directory not found: {}", d.display()),
-                    None => "ADR lint target not found: docs/adr (or conventional ADR directories)"
-                        .to_string(),
+                    None => {
+                        "ADR lint target not found in conventional ADR directories; pass `--dir <PATH>` or an explicit path"
+                            .to_string()
+                    }
                 })
             })?;
         let scanned = scan_adr_dir_recursive_nofollow(&canon_cwd, &resolved, euid, true)

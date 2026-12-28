@@ -32,7 +32,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "cortex",
     version = env!("CARGO_PKG_VERSION"),
-    about = "CORTEX-OS Neuro-Symbolic Exocortex & Stateless PR Governance Kernel",
+    about = "CORTEX-OS — Local guardrails, verified architectural memory, and a fast PR gate for AI coding agents",
     disable_version_flag = true
 )]
 pub struct Cli {

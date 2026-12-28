@@ -57,7 +57,7 @@ Use an Architecture Decision Record (`docs/adr/`) for major, hard-to-reverse cho
 
 ## 3. Audit Existing ADRs Without Changing Your Repo
 
-If your repository already has standard Markdown ADRs (Nygard or MADR format in `docs/decisions/`, `doc/adr/`, `doc/architecture/decisions/`, or `docs/adr/`), you can audit them read-only before running `cortex init`:
+If your repository already has standard Markdown ADRs (Nygard or MADR format in `docs/adr/`, `docs/decisions/`, `doc/adr/`, `doc/architecture/decisions/`, `docs/architecture-decisions/`, `docs/architecture/decisions/`, `docs/decision_records/`, or `adr/`), you can audit them read-only before running `cortex init`:
 
 ```bash
 # Check for broken file paths, broken links, duplicate numbers, and status drift (0 repo writes)

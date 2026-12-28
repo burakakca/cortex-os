@@ -405,6 +405,7 @@ fn write_portal_outputs(
     out_ancestors: &[PathBuf],
     portal: &PortalData,
     emit_json: bool,
+    show_vanilla_missing_dir_hint: bool,
 ) -> ExitCode {
     let raw_json = match serde_json::to_string_pretty(portal) {
         Ok(s) => escape_json_html_breakers(&s),
@@ -449,6 +450,12 @@ fn write_portal_outputs(
             portal.rules.len(),
             out_dir.display()
         );
+        if show_vanilla_missing_dir_hint {
+            println!(
+                "  hint: no conventional ADR directory found (probed: {}); pass `--dir <PATH>` to scan a custom directory",
+                cortex_core::adr_dir_scan::ADR_AUTO_DISCOVERY_DIRS.join(", "),
+            );
+        }
     }
     ExitCode::from(EXIT_OK)
 }
@@ -599,8 +606,15 @@ pub fn run_adr_site_cli_with_options(opts: AdrSiteCliOptions) -> ExitCode {
         }
     };
     let ns = compute_workspace_namespace_readonly(&ws);
+    let show_vanilla_missing_dir_hint = opts.vanilla && collected.resolved_adr_dir.is_none();
     let portal = assemble_portal_data(constitution, collected, rules, conn_opt.as_ref(), &ns);
-    write_portal_outputs(&opts.out_dir, &out_ancestors, &portal, opts.emit_json)
+    write_portal_outputs(
+        &opts.out_dir,
+        &out_ancestors,
+        &portal,
+        opts.emit_json,
+        show_vanilla_missing_dir_hint,
+    )
 }
 
 #[cfg(test)]

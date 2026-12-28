@@ -46,6 +46,7 @@ pub(super) struct CollectedMarkdownAdrs {
     pub amendment_edges: Vec<PortalEdgeItem>,
     pub policy_lock: Option<PolicyLockfile>,
     pub solo_ledger_verified: bool,
+    pub resolved_adr_dir: Option<String>,
 }
 
 pub(super) struct StrictAdrVerifyEnv<'a> {
@@ -289,6 +290,7 @@ pub(super) fn evaluate_strict_markdown_adr(
 struct ScannedSiteAdrBatch {
     files: Vec<(ScannedAdrFile, bool)>,
     includes_canonical_docs_adr: bool,
+    resolved_adr_dir: Option<String>,
 }
 
 fn scan_site_strict_sources_nofollow(
@@ -299,11 +301,13 @@ fn scan_site_strict_sources_nofollow(
     let canon_ws = canonicalize_workspace_root_nofollow(ws).map_err(map_site_scan_err)?;
     let mut entries = Vec::new();
     let mut includes_canonical_docs_adr = dir_override.is_none();
+    let mut resolved_adr_dir = None;
     if let Some(resolved) =
         resolve_adr_dir_nofollow(&canon_ws, dir_override, false, euid).map_err(map_site_scan_err)?
     {
         let is_docs_adr = resolved.is_canonical_docs_adr;
         includes_canonical_docs_adr |= is_docs_adr;
+        resolved_adr_dir = Some(resolved.rel_dir.clone());
         let scanned = scan_adr_dir_recursive_nofollow(&canon_ws, &resolved, euid, true)
             .map_err(map_site_scan_err)?;
         for f in scanned {
@@ -332,6 +336,7 @@ fn scan_site_strict_sources_nofollow(
     Ok(ScannedSiteAdrBatch {
         files: entries,
         includes_canonical_docs_adr,
+        resolved_adr_dir,
     })
 }
 
@@ -402,11 +407,13 @@ pub(super) fn collect_markdown_adrs_nofollow_with_options(
     let ScannedSiteAdrBatch {
         files: md_entries,
         includes_canonical_docs_adr,
+        resolved_adr_dir,
     } = scan_site_strict_sources_nofollow(ws, opts.dir_override)?;
     if md_entries.is_empty() && (!includes_canonical_docs_adr || loaded_ledger.is_none()) {
         return Ok(CollectedMarkdownAdrs {
             policy_lock: policy_lock_opt,
             solo_ledger_verified,
+            resolved_adr_dir,
             ..Default::default()
         });
     }
@@ -467,6 +474,7 @@ pub(super) fn collect_markdown_adrs_nofollow_with_options(
         amendment_edges,
         policy_lock: policy_lock_opt,
         solo_ledger_verified,
+        resolved_adr_dir,
     })
 }
 
