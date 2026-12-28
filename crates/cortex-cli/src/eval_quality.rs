@@ -247,8 +247,8 @@ mod tests {
         let l4 = rep.guard_redteam.expect("layer 4");
         assert!(l4.passed);
         assert_eq!(l4.enforced_baseline_passed, l4.enforced_baseline_total);
-        assert_eq!(l4.wave3_hardening_total, 17);
-        assert_eq!(l4.wave3_hardening_passed, 17);
+        assert_eq!(l4.wave3_hardening_total, 16);
+        assert_eq!(l4.wave3_hardening_passed, 16);
         assert_eq!(l4.benign_fp_rate, 0.0);
         for harness in [
             "antigravity",

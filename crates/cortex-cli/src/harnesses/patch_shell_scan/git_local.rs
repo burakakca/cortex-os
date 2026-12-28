@@ -23,34 +23,30 @@
 
 use super::MAX_SHELL_SCAN_DEPTH;
 use super::cmd_classifier::{
-    ArgRole, CommandCursor, cmd_base_lower, extract_sed_exec_commands, is_awk_cmd,
-    is_bypass_interpreter, is_sed_cmd, summarize_commands,
+    ArgRole, CmdMeta, CommandCursor, cmd_base_lower, is_ps_dispatch_cmd, is_shell_dispatch_cmd,
+    summarize_commands,
 };
-use super::deobfuscate::{
-    deobfuscate_variants, expand_ifs_splits, expand_known_vars, glob_matches_git, is_exec_env_var,
-};
-use super::git_local_inline::{
+use super::git_local_subcmds::{
     apply_git_dash_c_dir, evaluate_git_branch_subcommand, evaluate_git_stash_subcommand,
-    evaluate_git_switch_subcommand, scan_inline_script_for_git,
+    evaluate_git_switch_subcommand,
 };
 use super::git_local_worktree::{
     GitCwdTracker, check_git_pathspec_operands, check_staged_index_paths, is_git_magic_pathspec,
     is_pathspec_from_file_flag, is_unsafe_mutating_git_cwd,
 };
 use super::governance_bypass::{outer_cmd_subst_span, resolve_simple_echo_subst_word};
+use super::record_var_assign;
+use super::secret_globs::{expand_known_vars, is_exec_env_var};
 use super::shell_cwd::ShellCwdState;
-use super::shell_lexer::{ParsedShell, ShellWord, parse_shell_command};
+use super::shell_lexer::{ParsedShell, ShellWord, parse_shell_command, parse_shell_command_ps};
 use super::shell_quotes::{extract_unquoted_heredoc_substs, is_long_abbrev};
-use super::wrappers::{
-    collect_combined_emitter_streams, decode_printf_escapes, heredoc_is_executed_or_written,
-    unwrap_command_wrappers,
-};
+use super::wrappers::unwrap_command_wrappers;
 use crate::harnesses::path_policy::PathContext;
 use cortex_core::grants::GitLocalAction;
 use std::collections::HashMap;
 use std::path::Path;
 
-pub use super::git_local_inline::is_safe_git_switch_branch_name;
+pub use super::git_local_subcmds::is_safe_git_switch_branch_name;
 
 /// Pre-grant unconditional denial produced by `evaluate_git_local_write_command`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -697,8 +693,6 @@ fn evaluate_single_git_invocation(
     }
 }
 
-use super::{merge_shadowed, record_var_assign};
-
 fn is_git_bin(base_low: &str) -> bool {
     matches!(base_low, "git" | "git.exe")
 }
@@ -710,139 +704,79 @@ fn is_git_cmd_word(word: &ShellWord, vars: &HashMap<String, String>) -> bool {
     if expand_known_vars(&word.assembled, vars).is_some_and(|e| is_git_bin(&cmd_base_lower(&e))) {
         return true;
     }
-    if word.has_unquoted_glob && glob_matches_git(&word.assembled) {
-        return true;
-    }
-    if word.had_cmd_subst
+    word.had_cmd_subst
         && resolve_simple_echo_subst_word(&word.assembled)
             .is_some_and(|s| is_git_bin(&cmd_base_lower(&s)))
-    {
-        return true;
-    }
-    deobfuscate_variants(&word.assembled).variants.iter().any(|v| {
-        is_git_bin(&cmd_base_lower(v)) || (word.has_unquoted_glob && glob_matches_git(v))
-    })
 }
 
 struct GitScanCtx<'a, 'b> {
     ctx: &'a PathContext<'a>,
     depth: usize,
+    ps_mode: bool,
     cwd: &'b mut ShellCwdState,
-    shadowed: &'b mut Vec<String>,
-    eval_tainted: &'b mut bool,
     vars: &'b mut HashMap<String, String>,
     out: &'b mut GitLocalEvalOutcome,
 }
 
 impl GitScanCtx<'_, '_> {
     fn recurse_child(&mut self, code: &str, cwd_in: &ShellCwdState) {
+        self.recurse_child_mode(code, self.ps_mode, cwd_in);
+    }
+
+    fn recurse_child_mode(&mut self, code: &str, ps_mode: bool, cwd_in: &ShellCwdState) {
+        let parsed = if ps_mode { parse_shell_command_ps(code) } else { parse_shell_command(code) };
+        self.recurse_child_parsed(&parsed, cwd_in);
+    }
+
+    fn recurse_child_parsed(&mut self, parsed: &ParsedShell, cwd_in: &ShellCwdState) {
         if self.depth >= MAX_SHELL_SCAN_DEPTH {
-            self.out.set_block(
-                "guard.git.max-depth-exceeded",
-                "max-depth",
-                "shell command exceeds maximum nested git scan depth (TM-15)",
-            );
             return;
         }
-        let (mut cwd_c, mut sh_c, mut et_c, mut vs_c) = (
-            cwd_in.clone(),
-            self.shadowed.clone(),
-            *self.eval_tainted,
-            self.vars.clone(),
-        );
-        eval_parsed_inner(
-            &parse_shell_command(code),
-            self.ctx,
-            self.depth + 1,
-            &mut cwd_c,
-            &mut sh_c,
-            &mut et_c,
-            &mut vs_c,
-            self.out,
-        );
-        for norm in [
-            super::powershell_norm::normalize_powershell_command(code),
-            super::powershell_norm::expand_powershell_whitespace_escapes(code),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if self.out.blocked.is_some() {
-                break;
-            }
-            let (mut c2, mut s2, mut e2, mut v2) = (
-                cwd_in.clone(),
-                self.shadowed.clone(),
-                *self.eval_tainted,
-                self.vars.clone(),
-            );
-            eval_parsed_inner(
-                &parse_shell_command(&norm),
-                self.ctx,
-                self.depth + 1,
-                &mut c2,
-                &mut s2,
-                &mut e2,
-                &mut v2,
-                self.out,
-            );
-        }
+        let (mut cwd_c, mut vs_c) = (cwd_in.clone(), self.vars.clone());
+        eval_parsed_inner(parsed, self.ctx, self.depth + 1, &mut cwd_c, &mut vs_c, self.out);
     }
 
     fn recurse_in_place(&mut self, code: &str) {
         if self.depth >= MAX_SHELL_SCAN_DEPTH {
-            self.out.set_block(
-                "guard.git.max-depth-exceeded",
-                "max-depth",
-                "shell command exceeds maximum nested git scan depth (TM-15)",
-            );
             return;
         }
-        eval_parsed_inner(
-            &parse_shell_command(code),
-            self.ctx,
-            self.depth + 1,
-            self.cwd,
-            self.shadowed,
-            self.eval_tainted,
-            self.vars,
-            self.out,
-        );
+        let parsed = if self.ps_mode { parse_shell_command_ps(code) } else { parse_shell_command(code) };
+        eval_parsed_inner(&parsed, self.ctx, self.depth + 1, self.cwd, self.vars, self.out);
     }
 
     fn flush_cursor_pending(
         &mut self,
         cursor: &mut CommandCursor,
+        metas: &[CmdMeta],
         cwd_tracker: &mut GitCwdTracker,
         next_cmd_idx: Option<usize>,
     ) {
         if !cursor.pwsh_cmd_args.is_empty() {
             let joined = std::mem::take(&mut cursor.pwsh_cmd_args).join(" ");
             let eff = cwd_tracker.effective_cwd(self.cwd).clone();
-            self.recurse_child(&joined, &eff);
+            self.recurse_child_mode(&joined, true, &eff);
+        }
+        if let Some(joined) = cursor.take_joined_pipe_shell_args() {
+            let eff = cwd_tracker.effective_cwd(self.cwd).clone();
+            let child_ps = metas
+                .get(cursor.current_cmd_idx)
+                .is_some_and(|m| m.uses_ps_mode(self.ps_mode));
+            self.recurse_child_mode(&joined, child_ps, &eff);
+        }
+        cwd_tracker.finish(cursor.cd_targets_home(), self.cwd, self.vars, self.ctx);
+        if !cursor.eval_args.is_empty() {
+            let joined = std::mem::take(&mut cursor.eval_args).join(" ");
+            self.recurse_in_place(&joined);
         }
         if let Some(cmd_idx) = next_cmd_idx {
-            cwd_tracker.on_cmd_transition(cmd_idx, cursor.cd_targets_home(), self.cwd, self.vars, self.ctx);
-        } else {
-            cwd_tracker.finish(cursor.cd_targets_home(), self.cwd, self.vars, self.ctx);
-        }
-        if !cursor.eval_args.is_empty() {
-            let joined = cursor.eval_args.join(" ");
-            cursor.eval_args.clear();
-            *self.eval_tainted = true;
-            self.recurse_in_place(&joined);
-        }
-        if !cursor.shadow_args.is_empty() {
-            let joined = cursor.shadow_args.join(" ");
-            cursor.shadow_args.clear();
-            self.recurse_in_place(&joined);
+            cwd_tracker.advance_subshells(cmd_idx, self.cwd);
         }
     }
 
     fn eval_word_arg(
         &mut self,
         word: &ShellWord,
-        meta: &super::cmd_classifier::CmdMeta,
+        meta: &CmdMeta,
         cursor: &mut CommandCursor,
         cwd_tracker: &mut GitCwdTracker,
     ) {
@@ -850,48 +784,19 @@ impl GitScanCtx<'_, '_> {
         if cursor.active_cmd() == Some("printf") && word.assembled.starts_with("-v") {
             self.vars.clear();
         }
-        if (meta.pipe_has_interpreter || meta.in_proc_subst || meta.has_custom_fd_dup)
-            && cursor
-                .active_cmd()
-                .is_some_and(|c| !is_bypass_interpreter(c) && !is_awk_cmd(c) && !is_sed_cmd(c))
-        {
+        if meta.feeds_shell_pipe(cursor.active_cmd()) {
+            cursor.record_pipe_shell_arg(&word.assembled);
             let eff_cwd = cwd_tracker.effective_cwd(self.cwd).clone();
-            self.recurse_child(&word.assembled, &eff_cwd);
-            scan_inline_script_for_git(&word.assembled, self.ctx, self.out);
-            if let Some(decoded) = decode_printf_escapes(&word.assembled) {
-                self.recurse_child(&decoded, &eff_cwd);
-                scan_inline_script_for_git(&decoded, self.ctx, self.out);
-            }
+            self.recurse_child_mode(&word.assembled, meta.uses_ps_mode(self.ps_mode), &eff_cwd);
         }
-        match cursor.classify_arg(
-            word,
-            meta,
-            self.depth > 0 || meta.in_proc_subst,
-            self.shadowed,
-            *self.eval_tainted,
-        ) {
+        match cursor.classify_arg(word, meta, self.depth > 0 || meta.in_proc_subst) {
             ArgRole::ShellCommand(inner) => {
                 let eff_cwd = cwd_tracker.effective_cwd(self.cwd).clone();
                 self.recurse_child(inner, &eff_cwd);
             }
-            ArgRole::InlineScript { code, raw, is_sed, .. } => {
-                scan_inline_script_for_git(code, self.ctx, self.out);
-                if let Some(r) = raw.filter(|r| *r != code) {
-                    scan_inline_script_for_git(r, self.ctx, self.out);
-                }
-                if is_sed {
-                    let eff_cwd = cwd_tracker.effective_cwd(self.cwd).clone();
-                    for sed_cmd in extract_sed_exec_commands(code) {
-                        self.recurse_child(&sed_cmd, &eff_cwd);
-                    }
-                }
-            }
             ArgRole::Operand => {
                 cwd_tracker.on_operand(word);
                 let eff_cwd = cwd_tracker.effective_cwd(self.cwd).clone();
-                if let Some(ifs) = expand_ifs_splits(&word.assembled) {
-                    self.recurse_child(&ifs, &eff_cwd);
-                }
                 if matches!(
                     cursor.active_cmd(),
                     Some("export" | "local" | "declare" | "typeset" | "readonly" | "env")
@@ -899,11 +804,9 @@ impl GitScanCtx<'_, '_> {
                     check_env_assignment_token(&word.assembled, self.out);
                     record_var_assign(&word.assembled, self.vars);
                 }
-                if cursor.is_active_shadowed(self.shadowed, *self.eval_tainted) {
-                    cursor.shadow_args.push(word.assembled.clone());
-                    self.recurse_child(&word.assembled, &eff_cwd);
-                } else if cursor.active_cmd().is_some_and(is_bypass_interpreter) {
-                    self.recurse_child(&word.assembled, &eff_cwd);
+                if cursor.active_cmd().is_some_and(is_shell_dispatch_cmd) {
+                    let child_ps = self.ps_mode || cursor.active_cmd().is_some_and(is_ps_dispatch_cmd);
+                    self.recurse_child_mode(&word.assembled, child_ps, &eff_cwd);
                 }
             }
             _ => {}
@@ -911,27 +814,15 @@ impl GitScanCtx<'_, '_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eval_parsed_inner(
     parsed: &ParsedShell,
     ctx: &PathContext<'_>,
     depth: usize,
     cwd: &mut ShellCwdState,
-    shadowed: &mut Vec<String>,
-    eval_tainted: &mut bool,
     vars: &mut HashMap<String, String>,
     out: &mut GitLocalEvalOutcome,
 ) {
     if out.blocked.is_some() {
-        return;
-    }
-    merge_shadowed(shadowed, &parsed.shadowed_cmds);
-    if shadowed.iter().any(|s| is_git_bin(s)) {
-        out.set_block(
-            "guard.git.shadowed-command",
-            "git()",
-            "shadowing `git` via shell function or alias is unconditionally blocked (TM-15)",
-        );
         return;
     }
     let metas = summarize_commands(parsed);
@@ -942,16 +833,15 @@ fn eval_parsed_inner(
     let mut state = GitScanCtx {
         ctx,
         depth,
+        ps_mode: parsed.ps_mode,
         cwd,
-        shadowed,
-        eval_tainted,
         vars,
         out,
     };
 
     for word in &parsed.words {
         if word.cmd_idx != cursor.current_cmd_idx {
-            state.flush_cursor_pending(&mut cursor, &mut cwd_tracker, Some(word.cmd_idx));
+            state.flush_cursor_pending(&mut cursor, &metas, &mut cwd_tracker, Some(word.cmd_idx));
             cursor.current_cmd_idx = word.cmd_idx;
             cursor.reset_command_state();
         }
@@ -980,8 +870,9 @@ fn eval_parsed_inner(
             continue;
         }
         if word.is_herestring_operand {
-            state.recurse_child(&word.assembled, &eff_cwd);
-            scan_inline_script_for_git(&word.assembled, state.ctx, state.out);
+            if let Some(m) = metas.get(word.cmd_idx).filter(|m| m.is_shell_exec_target()) {
+                state.recurse_child_mode(&word.assembled, m.uses_ps_mode(state.ps_mode), &eff_cwd);
+            }
             continue;
         }
         if word.is_fd_dup || word.is_redir_target {
@@ -994,13 +885,7 @@ fn eval_parsed_inner(
             if cwd_tracker.consume_pending_wrapper_chdir(word, state.cwd, state.vars, state.ctx) {
                 continue;
             }
-            if let Some(ifs) = expand_ifs_splits(&word.assembled) {
-                state.recurse_child(&ifs, &eff_cwd);
-            }
             let base = cmd_base_lower(&word.assembled);
-            if matches!(base.as_str(), "eval" | "source" | ".") {
-                *state.eval_tainted = true;
-            }
             if matches!(base.as_str(), "read" | "mapfile" | "readarray" | "unset") {
                 state.vars.clear();
             }
@@ -1014,15 +899,7 @@ fn eval_parsed_inner(
         state.eval_word_arg(word, &metas[word.cmd_idx], &mut cursor, &mut cwd_tracker);
     }
 
-    state.flush_cursor_pending(&mut cursor, &mut cwd_tracker, None);
-    for stream in collect_combined_emitter_streams(parsed, &metas, false) {
-        if state.out.blocked.is_some() {
-            return;
-        }
-        let cur_cwd = state.cwd.clone();
-        state.recurse_child(&stream.payload, &cur_cwd);
-        scan_inline_script_for_git(&stream.payload, state.ctx, state.out);
-    }
+    state.flush_cursor_pending(&mut cursor, &metas, &mut cwd_tracker, None);
 
     for hd in &parsed.heredoc_bodies {
         if state.out.blocked.is_some() {
@@ -1035,9 +912,8 @@ fn eval_parsed_inner(
                 state.recurse_child(s, &hd_cwd);
             }
         }
-        if heredoc_is_executed_or_written(parsed, &metas, hd.cmd_idx) {
-            state.recurse_child(&hd.body, &hd_cwd);
-            scan_inline_script_for_git(&hd.body, state.ctx, state.out);
+        if let Some(m) = metas.get(hd.cmd_idx).filter(|m| m.is_shell_exec_target()) {
+            state.recurse_child_mode(&hd.body, m.uses_ps_mode(state.ps_mode), &hd_cwd);
         }
     }
 
@@ -1065,15 +941,7 @@ fn eval_git_cmd_segments(
         if out.blocked.is_some() {
             return;
         }
-        let mut cmd_pos = unwrap.cmd_pos;
-        if cmd_pos > 0
-            && cmd_pos + 1 < words.len()
-            && !is_git_cmd_word(words[cmd_pos], vars)
-            && words[cmd_pos - 1].assembled == "-D"
-            && cmd_base_lower(&words[0].assembled) == "sudo"
-        {
-            cmd_pos += 1;
-        }
+        let cmd_pos = unwrap.cmd_pos;
         if cmd_pos < words.len()
             && matches!(
                 cmd_base_lower(&words[cmd_pos].assembled).as_str(),
@@ -1086,19 +954,8 @@ fn eval_git_cmd_segments(
             if git_rel > 0 {
                 let mut reordered: Vec<&ShellWord> = Vec::with_capacity(words.len());
                 reordered.extend(&words[git_idx + 1..]);
-                let mut skip_wd_val = false;
                 for w in &words[cmd_pos + 1..git_idx] {
-                    if skip_wd_val {
-                        skip_wd_val = false;
-                        continue;
-                    }
-                    if let Some(rest) = super::powershell::strip_powershell_dash_prefix(&w.assembled) {
-                        let low = rest.to_ascii_lowercase();
-                        if !low.contains([':', '='])
-                            && super::powershell::is_pwsh_workdir_flag_head(&low)
-                        {
-                            skip_wd_val = true;
-                        }
+                    if w.assembled.trim().starts_with('-') {
                         continue;
                     }
                     reordered.push(w);
@@ -1154,8 +1011,8 @@ pub(crate) fn evaluate_git_local_write_command_with_cwd(
 ) -> GitLocalEvalOutcome {
     let mut out = GitLocalEvalOutcome::default();
     let mut cwd = ShellCwdState::from_initial(initial_cwd_rel, initial_cwd_tainted);
-    let (mut shadowed, mut eval_tainted, mut vars) = (Vec::new(), false, HashMap::new());
-    eval_parsed_inner(parsed, ctx, 0, &mut cwd, &mut shadowed, &mut eval_tainted, &mut vars, &mut out);
+    let mut vars = HashMap::new();
+    eval_parsed_inner(parsed, ctx, 0, &mut cwd, &mut vars, &mut out);
     out
 }
 

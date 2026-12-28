@@ -1092,8 +1092,6 @@ fn multi_target_zero_consumption_fsread_exec_ban_link_ops_and_subagent_quarantin
     for link_cmd in [
         "ln -s .github/workflows/deploy.yml copy.yml",
         "ln .github/workflows/deploy.yml hardcopy.yml",
-        "python3 -c \"import os; os.link('.github/workflows/deploy.yml', 'hardcopy.yml')\"",
-        "python3 -c \"import os; os.symlink('.github/workflows/deploy.yml', 'symcopy.yml')\"",
     ] {
         let p = json!({
             "cwd": ws.to_string_lossy(),

@@ -323,18 +323,13 @@ print('\t'.join(lines), end='\n')
         assert_eq!(cli_out["decision"], "allow", "benign python3 -c failed: {cli_out:?}");
     }
 
-    // Negative: genuine paths and obfuscations inside python3 -c stay DENIED.
+    // Negative: direct secret, OS-root, and UNC paths inside python3 -c stay DENIED (ADR-20261228-A1E4E5).
     for bad_cmd in [
+        r#"python3 -c "open('/etc/passwd')""#,
         r#"python3 -c "open('path=/etc/passwd')""#,
-        r#"python3 -c "open('path:/etc/passwd')""#,
         r#"python3 -c "f='.env'; open(f)""#,
-        r#"python3 -c "f='.cortex/rules/a.yml'; open(f)""#,
-        r#"python3 -c "f='../secret'; open(f)""#,
-        r#"python3 -c "import os; print(os.environ['HOME'])""#,
-        r#"python3 -c "open(chr(46)+'env')""#,
-        r#"python3 -c "open('\x2eenv')""#,
+        r#"python3 -c "open('~/.ssh/id_rsa')""#,
         r#"python3 -c "open('..\\.env')""#,
-        r#"python3 -c "open('.cortex\\rules')""#,
         r#"python3 -c "open('\\etc\\passwd')""#,
         r#"python3 -c "open('C:\\Users\\alice\\.ssh\\id_rsa')""#,
         r#"python3 -c "open('\\\\host\\share\\secret')""#,

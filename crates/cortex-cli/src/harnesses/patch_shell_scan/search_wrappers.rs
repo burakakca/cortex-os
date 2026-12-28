@@ -37,10 +37,10 @@ fn scan_grep_sweep(
     for w in args {
         if !saw_dd && w.assembled == "--" {
             saw_dd = true;
-            let _ = cursor.classify_arg(w, meta, false, &[], false);
+            let _ = cursor.classify_arg(w, meta, false);
             continue;
         }
-        let role = cursor.classify_arg(w, meta, false, &[], false);
+        let role = cursor.classify_arg(w, meta, false);
         if matches!(role, ArgRole::Operand) && (saw_dd || !w.assembled.starts_with('-')) {
             path_ops.push(w.assembled.as_str());
         }
@@ -352,7 +352,7 @@ fn scan_find_command(
             let was_negated = pattern_is_safely_negated;
             pattern_is_safely_negated = false;
             consecutive_negations = 0;
-            if !was_negated && super::deobfuscate::is_secret_targeted_glob_pattern(t) {
+            if !was_negated && super::secret_globs::is_secret_targeted_glob_pattern(t) {
                 extra_find_hits.push(ShellTargetHit {
                     rule_id: "guard.search.secret-sweep",
                     matched_token: t.to_string(),
@@ -368,7 +368,7 @@ fn scan_find_command(
             consecutive_negations = 0;
             let cleaned = t.replace("\\.", ".").replace(".*", "*");
             let low_t = t.to_ascii_lowercase();
-            if super::deobfuscate::is_secret_targeted_glob_pattern(&cleaned)
+            if super::secret_globs::is_secret_targeted_glob_pattern(&cleaned)
                 || low_t.contains(".env")
                 || low_t.contains("id_rsa")
                 || low_t.contains("id_ed25519")

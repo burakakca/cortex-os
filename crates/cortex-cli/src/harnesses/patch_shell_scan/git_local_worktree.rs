@@ -5,7 +5,6 @@
 
 use super::cmd_flag_rules::parse_env_chdir_arg;
 use super::git_local::{GitLocalEvalOutcome, matches_git_long_flag};
-use super::powershell::PwshWorkdirTracker;
 use super::shell_cwd::{PendingCwdOp, ShellCwdState};
 use super::shell_lexer::{ParsedShell, ShellWord};
 use crate::harnesses::path_namei::{
@@ -395,7 +394,6 @@ pub(super) struct GitCwdTracker {
     cmd_cwd_override: Option<ShellCwdState>,
     wrapper_expect_chdir: bool,
     wrapper_saw_dd: bool,
-    pwsh_wd: PwshWorkdirTracker,
     cmd_cwds: Vec<ShellCwdState>,
 }
 
@@ -409,24 +407,14 @@ impl GitCwdTracker {
             subshell_edges, entered_subshells, subshell_stack: Vec::new(),
             pending_cwd: PendingCwdOp::None, cmd_cwd_override: None,
             wrapper_expect_chdir: false, wrapper_saw_dd: false,
-            pwsh_wd: PwshWorkdirTracker::default(),
             cmd_cwds: vec![initial.clone(); max_cmd],
         }
     }
 
-    pub(super) fn on_cmd_transition(
-        &mut self,
-        next_cmd_idx: usize,
-        cd_to_home: bool,
-        cwd: &mut ShellCwdState,
-        vars: &HashMap<String, String>,
-        ctx: &PathContext<'_>,
-    ) {
-        self.finish(cd_to_home, cwd, vars, ctx);
+    pub(super) fn advance_subshells(&mut self, next_cmd_idx: usize, cwd: &mut ShellCwdState) {
         self.cmd_cwd_override = None;
         self.wrapper_expect_chdir = false;
         self.wrapper_saw_dd = false;
-        self.pwsh_wd.reset();
         while self.subshell_stack.last().is_some_and(|&(end, _)| next_cmd_idx > end) {
             if let Some((_, saved)) = self.subshell_stack.pop() { *cwd = saved; }
         }
@@ -457,7 +445,6 @@ impl GitCwdTracker {
     pub(super) fn on_cmd_pos(&mut self, base: &str, cmd_idx: usize, cwd: &ShellCwdState) {
         self.wrapper_expect_chdir = false;
         self.wrapper_saw_dd = false;
-        self.pwsh_wd.reset();
         self.pending_cwd.enter_cmd(base);
         if self.cmd_cwd_override.is_none() && let Some(slot) = self.cmd_cwds.get_mut(cmd_idx) {
             *slot = cwd.clone();
@@ -468,7 +455,7 @@ impl GitCwdTracker {
         let chdir_tok = match active_cmd {
             Some("env") => parse_env_chdir_arg(&mut self.wrapper_expect_chdir, &mut self.wrapper_saw_dd, &word.assembled),
             Some("sudo") => parse_sudo_chdir_arg(&mut self.wrapper_expect_chdir, &mut self.wrapper_saw_dd, &word.assembled),
-            _ => self.pwsh_wd.feed(active_cmd, &word.assembled),
+            _ => None,
         };
         if let Some(dir) = chdir_tok {
             self.apply_wrapper_dir(dir, word, cwd, vars, ctx);

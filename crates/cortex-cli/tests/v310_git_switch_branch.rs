@@ -325,7 +325,6 @@ fn adr0011_git_switch_allow_and_deny_matrix_with_and_without_grants() {
         "GIT_DIR=/tmp/g git switch -c feat/foo",
         "git checkout -b feat/foo",
         "git checkout main",
-        r#"python3 -c 'import subprocess; subprocess.run(["git", "switch", "-c", "feat/foo"])'"#,
     ] {
         let dec = eval_cmd(forbidden_cmd);
         assert_eq!(

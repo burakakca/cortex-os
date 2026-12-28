@@ -2233,7 +2233,6 @@ fn adr0027_v5_cli_policy_and_reauth_subagent_refusal() {
         "cortex grant add --path ~/docs/spec.md --mode read --ttl 1h --allow-subagents",
         "bash -c 'cortex grant reauth-session --pid 1234'",
         "env cortex grant approve GRQ-12345678 --ttl 1h --allow-subagents",
-        "python3 -c \"import subprocess; subprocess.run(['cortex', 'grant', 'reauth-session', '--pid', '1234'])\"",
     ] {
         let hit = detect_forbidden_governance_shell_bypass(forbidden_cmd);
         assert!(

@@ -717,39 +717,64 @@ pub(crate) fn is_authorized_harness_runtime_target(
     }
 }
 
-/// Return `true` iff `raw_target` is an authorized Antigravity conversation runtime scratch script
+/// Resolve and verify an authorized Antigravity conversation runtime scratch script path
 /// (`~/.gemini/antigravity/brain/<conversationId>/scratch/**`, non-secret, `O_NOFOLLOW`, EUID)
-/// permitted as `run_workflow(ScriptPath=...)` input (`ADR-0014` §1).
-pub(crate) fn is_verified_antigravity_scratch_script_path(
+/// permitted as `run_workflow(ScriptPath=...)` input (`ADR-0014` §1), returning the canonical
+/// `$HOME`-expanded `PathBuf` so `~/...` inputs are never mis-joined onto workspace `Cwd`.
+pub(crate) fn resolve_verified_antigravity_scratch_script_path(
     harness_opt: Option<HarnessId>,
     raw_target: &str,
     payload: &Value,
     home_dir_opt: Option<&Path>,
-) -> bool {
-    if harness_opt != Some(HarnessId::Antigravity) { return false; }
-    let Some(home) = home_dir_opt else { return false; };
-    let Some((euid, canon_home, segs)) = parse_home_relative_target(raw_target, home) else { return false; };
+) -> Option<PathBuf> {
+    if harness_opt != Some(HarnessId::Antigravity) {
+        return None;
+    }
+    let home = home_dir_opt?;
+    let (euid, canon_home, segs) = parse_home_relative_target(raw_target, home)?;
     if segs.len() < 6
         || segs[0] != ".gemini"
         || !ALLOWED_ANTIGRAVITY_SURFACES.contains(&segs[1].as_str())
         || segs[2] != "brain"
         || segs[4] != "scratch"
     {
-        return false;
+        return None;
     }
-    let Some(conv_id) = payload
+    let conv_id = payload
         .get("conversationId")
         .or_else(|| payload.get("conversation_id"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| is_valid_conversation_slug(s))
-    else { return false; };
-    if segs[3] != conv_id { return false; }
+        .filter(|s| is_valid_conversation_slug(s))?;
+    if segs[3] != conv_id {
+        return None;
+    }
     let tail = &segs[4..];
     if tail.iter().any(|s| s.starts_with('.')) || contains_forbidden_runtime_secret_or_config(tail) {
-        return false;
+        return None;
     }
-    verify_home_chain_nofollow_euid(home, &canon_home, euid, &segs, 5)
+    if !verify_home_chain_nofollow_euid(home, &canon_home, euid, &segs, 5) {
+        return None;
+    }
+    let mut resolved = canon_home;
+    for seg in &segs {
+        resolved.push(seg);
+    }
+    Some(resolved)
+}
+
+/// Return `true` iff `raw_target` is an authorized Antigravity conversation runtime scratch script
+/// (`~/.gemini/antigravity/brain/<conversationId>/scratch/**`, non-secret, `O_NOFOLLOW`, EUID)
+/// permitted as `run_workflow(ScriptPath=...)` input (`ADR-0014` §1).
+#[cfg(test)]
+pub(crate) fn is_verified_antigravity_scratch_script_path(
+    harness_opt: Option<HarnessId>,
+    raw_target: &str,
+    payload: &Value,
+    home_dir_opt: Option<&Path>,
+) -> bool {
+    resolve_verified_antigravity_scratch_script_path(harness_opt, raw_target, payload, home_dir_opt)
+        .is_some()
 }
 
 /// Return `true` iff `raw_target` is an authorized non-code prose/JSON runtime artifact (e.g.

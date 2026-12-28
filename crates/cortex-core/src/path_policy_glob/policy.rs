@@ -361,7 +361,7 @@ impl RepoPathPolicy {
             })
     }
 
-    /// Stage-1 shell glob helper (`deobfuscate.rs`): return `true` iff shell glob segments `ws_segs`
+    /// Shell glob helper (`secret_globs.rs`): return `true` iff shell glob segments `ws_segs`
     /// (or `raw_pattern` fallback) overlap any custom Tier-1/Tier-2A pattern or its strict proper ancestor.
     pub fn glob_matches_custom_target(&self, ws_segs: &[&str], raw_pattern: &str) -> bool {
         if !self.has_custom_protected_paths() {

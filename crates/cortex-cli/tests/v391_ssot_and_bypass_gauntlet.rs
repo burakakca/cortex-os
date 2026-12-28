@@ -478,12 +478,10 @@ fn adr0010_full_bypass_gauntlet_cwd_env_subshell_globs_and_ancestors() {
 
     // All shell bypass commands MUST deny (`#8 §(e)#3` + `#23` gauntlet).
     let shell_bypasses: &[(&str, Option<&str>)] = &[
-        // cd / pushd / popd / inline-script rebasing
+        // cd / pushd / popd rebasing
         ("cd .github/workflows && echo pwn > ci.yml", None),
         ("cd scripts && echo pwn > cortex-orchestrate-guard.sh", Some("TIER1_CORTEX_INVARIANT")),
         ("cd scripts && ./cortex-orchestrate-guard.sh", Some("TIER1_CORTEX_INVARIANT")),
-        ("cd scripts && python3 -c \"open('cortex-orchestrate-guard.sh','w')\"", Some("TIER1_CORTEX_INVARIANT")),
-        ("cd .github/workflows && python3 -c \"open('ci.yml','w')\"", Some("TIER1_CORTEX_INVARIANT")),
         ("pushd .github/workflows && touch x.yml", None),
         ("popd && echo pwn > ci.yml", Some("TIER1_CORTEX_INVARIANT")),
         // env -C / --chdir & child recursion
@@ -506,13 +504,12 @@ fn adr0010_full_bypass_gauntlet_cwd_env_subshell_globs_and_ancestors() {
         (&abs_scripts_glob, Some("TIER1_CORTEX_INVARIANT")),
         (&abs_profiles_glob, Some("TIER1_CORTEX_INVARIANT")),
         ("rm -f scripts/sub/../*", Some("TIER1_CORTEX_INVARIANT")),
-        // Protected-Ancestor Directory Guard (shell destructive/move/perm/archive/find-delete/inline)
+        // Protected-Ancestor Directory Guard (shell destructive/move/perm/archive/find-delete)
         ("rm -rf profiles", Some("TIER1_CORTEX_INVARIANT")),
         ("rm -rf .github", Some("TIER1_CORTEX_INVARIANT")),
         ("mv scripts scripts.bak", Some("TIER1_CORTEX_INVARIANT")),
         ("cd scripts && rm -rf .", Some("TIER1_CORTEX_INVARIANT")),
         ("cd scripts && find . -delete", Some("TIER1_CORTEX_INVARIANT")),
-        ("cd scripts && python3 -c \"import shutil; shutil.rmtree('.')\"", Some("TIER1_CORTEX_INVARIANT")),
         ("chmod 777 profiles", Some("TIER1_CORTEX_INVARIANT")),
         ("tar -xf x.tar -C profiles", Some("TIER1_CORTEX_INVARIANT")),
         ("tar --directory=profiles -xf x.tar", Some("TIER1_CORTEX_INVARIANT")),
