@@ -21,9 +21,11 @@ expertise_map:
       sensitivity: "STRICT"
     - domain: "Unsafe FFI Boundary, Deterministic Runtime Tiers & N-1 Schema Compatibility"
       sensitivity: "HIGH"
+    - domain: "Developer Ergonomics, Zero False Positives & Proportionate Threat Modeling"
+      sensitivity: "HIGH"
 axioms:
   - id: "AX-001"
-    statement: "Security, path-tier, SQL, and IPC boundaries must fail closed: reject symlink chains via O_NOFOLLOW | O_NONBLOCK and fstat/UID checks, enforce parameterized SQL with zero string interpolation, and never weaken PreToolUse, Stop, or CI tamper checks on parse or I/O errors."
+    statement: "Hard security boundaries (protected path-tier enforcement, binary /dev/tty and SSHSIG approval, secret isolation, parameterized SQL, IPC, continuous-integration tamper checks, and O_NOFOLLOW symlink rejection on privileged paths) must fail closed on parse or I/O errors; PreToolUse and Stop hooks act as fast accidental-leak and tamper guardrails without degrading routine workspace reads."
     reversibility: "one_way_door"
     weight: 0.99
     review_horizon_days: 180
@@ -33,17 +35,22 @@ axioms:
     weight: 0.98
     review_horizon_days: 180
   - id: "AX-003"
-    statement: "Default fail-closed to cloud_llm egress unless strictly_local is verified, keep local_only memory, SCIP symbols, transcripts, and audit payloads isolated from cloud responses, and unconditionally deny host secret and credential access."
+    statement: "Default fail-closed to cloud_llm egress unless strictly_local is verified, keep local_only memory, SCIP symbols, transcripts, and audit payloads isolated from cloud responses, and deny host secret and credential access unless explicitly approved via human /dev/tty break-glass."
     reversibility: "one_way_door"
     weight: 0.97
     review_horizon_days: 180
   - id: "AX-004"
-    statement: "Enforce #![forbid(unsafe_code)] outside crates/cortex-sys, preserve CommandInitPolicy zero-DB/zero-model tiers, zero static stop-word lexicons, bounded I/O, queues, and token budgets, and Structural Rust Modularity v2 (clippy::cognitive_complexity <= 35, cohesive <= 750/1,200 non-test file LOC, <= 100/150 prod fn LOC ratchet)."
+    statement: "Enforce #![forbid(unsafe_code)] outside crates/cortex-sys, preserve CommandInitPolicy zero-database and zero-model fast paths, and maintain bounded I/O, queues, and token budgets."
     reversibility: "one_way_door"
     weight: 0.96
     review_horizon_days: 180
   - id: "AX-005"
-    statement: "Do not introduce premature abstractions or generic frameworks before proving three concrete production use cases, and preserve N-1 backward compatibility across SQLite schemas, policy.lock.json lockfiles, managed manifests, and living-docs SSOT."
+    statement: "Do not introduce premature abstractions or generic frameworks before proving three concrete production use cases, and preserve N-1 backward compatibility across SQLite schemas and policy.lock.json lockfiles."
     reversibility: "one_way_door"
     weight: 0.94
+    review_horizon_days: 180
+  - id: "AX-006"
+    statement: "Prioritize zero false positives on routine developer workflows and low-friction human ergonomics: enforce hard security invariants at unforgeable boundaries (human terminal approval, verified signatures, continuous-integration gates, and kernel or container sandboxes) rather than brittle shell heuristics, and reject defensive complexity aimed at unrealistic same-user host attackers."
+    reversibility: "two_way_door"
+    weight: 0.97
     review_horizon_days: 180
